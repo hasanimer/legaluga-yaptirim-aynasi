@@ -1,0 +1,143 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/hasanimer/legaluga-yaptirim-aynasi/main/schemas/degisiklikler.schema.json",
+  "title": "Legaluga Yaptırım Aynası degisiklikler.json",
+  "description": "Change summary of one mirror release: OFAC's official change feed (DeltaFile/1.0) for the newest publications, and a uid diff against the previous release. Optional asset, referenced by manifest.json 'degisiklikler' with its SHA-256. Serialized as compact UTF-8 JSON, at most 8 MiB. The producer (scripts/ayna.py, degisiklik_ozeti_dogrula) emits exactly the properties listed here. Consumers must ignore unknown properties. All uid lists hold sdnEntry/uid values of the OFAC XML, sorted ascending and without duplicates.",
+  "type": "object",
+  "required": ["surum", "etiket", "olusturuldu_at", "ofac_yayinlari", "liste_farki", "uyarilar"],
+  "properties": {
+    "surum": {
+      "description": "Change summary format version.",
+      "const": 1
+    },
+    "etiket": {
+      "description": "Release tag; same as manifest.json 'etiket'.",
+      "type": "string",
+      "pattern": "^ayna-[0-9]{12}$"
+    },
+    "olusturuldu_at": {
+      "description": "Same as manifest.json 'olusturuldu_at' (ISO 8601 UTC).",
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"
+    },
+    "ofac_yayinlari": {
+      "description": "OFAC publications from the official change feed, or null when the feed could not be read.",
+      "oneOf": [
+        {"type": "null"},
+        {
+          "type": "object",
+          "required": ["gecmis_url", "yayinlar"],
+          "properties": {
+            "gecmis_url": {
+              "description": "Root of OFAC's yearly publication history (append the year).",
+              "const": "https://sanctionslistservice.ofac.treas.gov/changes/history/"
+            },
+            "yayinlar": {
+              "description": "Publications, newest first (strictly decreasing yayin_id).",
+              "type": "array",
+              "minItems": 1,
+              "items": {"$ref": "#/$defs/yayin"}
+            }
+          }
+        }
+      ]
+    },
+    "liste_farki": {
+      "description": "Diff against the previous release, keyed by list key. A list is absent when there is no previous release or file. 'degisen' compares a normalized form of each sdnEntry (namespace and whitespace independent), so it also catches changes that OFAC deltas do not show per record and is usually larger than delta counts.",
+      "type": "object",
+      "propertyNames": {"enum": ["ofac:sdn", "ofac:non_sdn"]},
+      "additionalProperties": {"$ref": "#/$defs/liste_farki"}
+    },
+    "uyarilar": {
+      "description": "Warnings: parts of the change data that are missing in this release.",
+      "type": "array",
+      "items": {"type": "string"}
+    }
+  },
+  "$defs": {
+    "sha256": {
+      "description": "Lowercase hexadecimal SHA-256.",
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "publish_date": {
+      "description": "OFAC list date as MM/DD/YYYY (U.S. order).",
+      "type": "string",
+      "pattern": "^(0[1-9]|1[0-2])/(0[1-9]|[12][0-9]|3[01])/[0-9]{4}$"
+    },
+    "uidler": {
+      "description": "sdnEntry/uid values, sorted ascending, no duplicates.",
+      "type": "array",
+      "uniqueItems": true,
+      "items": {"type": "integer", "minimum": 1}
+    },
+    "yayin": {
+      "type": "object",
+      "required": ["yayin_id", "yayin_zamani", "delta_tarihi", "yayin_turu", "ad", "kaynak_url", "sha256", "boyut", "eklenen", "cikarilan", "degisen"],
+      "properties": {
+        "yayin_id": {
+          "description": "OFAC publicationID.",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9999999999
+        },
+        "yayin_zamani": {
+          "description": "datePublished from the history feed: U.S. Eastern local time, no UTC offset.",
+          "type": "string",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,7})?$"
+        },
+        "delta_tarihi": {
+          "description": "publicationInfo/datePublished inside the delta file, usually with an offset (e.g. 2026-12-08T00:00:00-05:00).",
+          "type": "string",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,7})?(Z|[+-][0-9]{2}:[0-9]{2})?$"
+        },
+        "yayin_turu": {
+          "description": "OFAC publicationType, e.g. 'Standard Action'.",
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9 ()&/,.'-]{0,99}$"
+        },
+        "ad": {
+          "description": "Release asset name of the unmodified delta XML: ofac-delta-<yayin_id>.xml.",
+          "type": "string",
+          "pattern": "^ofac-delta-[1-9][0-9]{0,9}\\.xml$"
+        },
+        "kaynak_url": {
+          "description": "Official URL of the delta: https://sanctionslistservice.ofac.treas.gov/changes/<yayin_id>.",
+          "type": "string",
+          "pattern": "^https://sanctionslistservice\\.ofac\\.treas\\.gov/changes/[1-9][0-9]{0,9}$"
+        },
+        "sha256": {
+          "description": "SHA-256 of the delta file asset.",
+          "$ref": "#/$defs/sha256"
+        },
+        "boyut": {
+          "description": "Size of the delta file asset in bytes (at most 40 MiB).",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 41943040
+        },
+        "eklenen": {"description": "Entities with action=\"add\".", "$ref": "#/$defs/uidler"},
+        "cikarilan": {"description": "Entities with action=\"remove\".", "$ref": "#/$defs/uidler"},
+        "degisen": {"description": "Entities without an action attribute (changed child elements).", "$ref": "#/$defs/uidler"}
+      }
+    },
+    "liste_farki": {
+      "type": "object",
+      "required": ["onceki_etiket", "onceki_sha256", "onceki_publish_date", "sha256", "publish_date", "eklenen", "cikarilan", "degisen"],
+      "properties": {
+        "onceki_etiket": {
+          "description": "Tag of the previous release compared against.",
+          "type": "string",
+          "pattern": "^ayna-[0-9]{12}$"
+        },
+        "onceki_sha256": {"description": "SHA-256 of the previous file.", "$ref": "#/$defs/sha256"},
+        "onceki_publish_date": {"description": "Publish_Date of the previous file.", "$ref": "#/$defs/publish_date"},
+        "sha256": {"description": "SHA-256 of this release's file.", "$ref": "#/$defs/sha256"},
+        "publish_date": {"description": "Publish_Date of this release's file.", "$ref": "#/$defs/publish_date"},
+        "eklenen": {"description": "uids only in the new file.", "$ref": "#/$defs/uidler"},
+        "cikarilan": {"description": "uids only in the previous file.", "$ref": "#/$defs/uidler"},
+        "degisen": {"description": "uids in both files whose normalized sdnEntry differs.", "$ref": "#/$defs/uidler"}
+      }
+    }
+  }
+}

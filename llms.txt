@@ -1,0 +1,36 @@
+# Legaluga Yaptırım Aynası (OFAC sanctions list mirror)
+
+> Unofficial, byte-for-byte mirror of the U.S. Treasury OFAC SDN list (`sdn.xml`) and Non-SDN Consolidated list (`consolidated.xml`), published as GitHub Releases of `hasanimer/legaluga-yaptirim-aynasi`. Every file is verified against OFAC's official SHA-256 and size before release. Each release also carries `manifest.json` (hashes, sizes, publish dates, record counts, freshness heartbeat) and optional change data (`degisiklikler.json` plus OFAC delta XML files). This is NOT an official OFAC source and is not affiliated with OFAC or the U.S. Treasury; verify with OFAC before any compliance decision.
+
+Field names, tags and identifiers are Turkish. The glossary in [AGENTS.md](https://github.com/hasanimer/legaluga-yaptirim-aynasi/blob/main/AGENTS.md#glossary-turkish--english) maps them to English. Main facts:
+
+- Latest manifest: `https://github.com/hasanimer/legaluga-yaptirim-aynasi/releases/latest/download/manifest.json`
+- Data file of a release: `https://github.com/hasanimer/legaluga-yaptirim-aynasi/releases/download/<etiket>/<ad>`. `<etiket>` (tag) and `<ad>` (file name) come from the manifest. Do not fetch data files through `latest`: a new release could appear between the two requests.
+- Tags match `^ayna-[0-9]{12}$` (UTC `YYYYMMDDHHMM`). The newest 30 releases are kept and older ones are deleted, so do not hard-code old tags.
+- List keys: `ofac:sdn` → `sdn.xml`, `ofac:non_sdn` → `consolidated.xml`.
+- Freshness: `son_kontrol_at` (last check, ISO 8601 UTC) is refreshed on every successful run, scheduled at least every 6 hours. Treat the mirror as stale if it is older than 48 hours. `olusturuldu_at` only changes when the lists change. `publish_date` (MM/DD/YYYY) is OFAC's list date.
+- Integrity: check each downloaded file's byte size (`boyut`) and SHA-256 (`sha256`) against the manifest. `resmi_sha256` is the official OFAC hash and always equals `sha256`.
+- Dates in `publish_date` are U.S. format MM/DD/YYYY, not DD/MM/YYYY.
+- Consumers must ignore unknown JSON properties. New optional fields can be added without bumping `surum` (format version, currently `1`).
+
+## Reading the data
+
+- [JSON Schema: manifest.json](https://raw.githubusercontent.com/hasanimer/legaluga-yaptirim-aynasi/main/schemas/manifest.schema.json): contract of the per-release manifest.
+- [JSON Schema: degisiklikler.json](https://raw.githubusercontent.com/hasanimer/legaluga-yaptirim-aynasi/main/schemas/degisiklikler.schema.json): contract of the change summary (added, removed and changed `sdnEntry/uid` values per OFAC publication and against the previous release).
+- [Releases](https://github.com/hasanimer/legaluga-yaptirim-aynasi/releases): all mirrored versions with their assets.
+- [README (Turkish, full detail)](https://github.com/hasanimer/legaluga-yaptirim-aynasi/blob/main/README.md): validation rules, schedule rationale and operations. It ends with an English summary.
+
+## Official sources
+
+- [OFAC Sanctions List Service](https://sanctionslistservice.ofac.treas.gov/): the authoritative source of `sdn.xml` and `consolidated.xml`.
+- [OFAC Sanctions List Search](https://sanctionssearch.ofac.treas.gov/): official name search.
+
+## Working on the code
+
+- [AGENTS.md](https://github.com/hasanimer/legaluga-yaptirim-aynasi/blob/main/AGENTS.md): repository layout, commands, invariants and glossary for coding agents.
+- [scripts/ayna.py](https://github.com/hasanimer/legaluga-yaptirim-aynasi/blob/main/scripts/ayna.py): the mirror script (Python 3 standard library only).
+- [.github/workflows/ayna.yml](https://github.com/hasanimer/legaluga-yaptirim-aynasi/blob/main/.github/workflows/ayna.yml): the scheduled GitHub Actions workflow.
+
+## Optional
+
+- [LICENSE](https://github.com/hasanimer/legaluga-yaptirim-aynasi/blob/main/LICENSE): MIT for scripts and docs. The OFAC data is a U.S. Government work and is in the public domain in the U.S. (17 U.S.C. § 105). The MIT license does not cover it.
