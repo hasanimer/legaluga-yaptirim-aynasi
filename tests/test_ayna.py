@@ -1443,5 +1443,133 @@ class DegisiklikUctanUcaTestleri(UctanUcaTestler):
         )
 
 
+class SemaTestleri(unittest.TestCase):
+    """schemas/*.schema.json, betikteki sözleşmeyle (anahtarlar, sabitler, sınırlar) aynı kalmalı.
+
+    Şemalar yapay zekâ ajanları ve öteki okuyucular içindir; betik onları kullanmaz. Burada
+    yalnız standart kütüphaneyle denetlenebilen kısım denetlenir.
+    """
+
+    SEMA_DIZINI = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "schemas")
+
+    def sema(self, ad: str) -> dict:
+        with open(os.path.join(self.SEMA_DIZINI, ad), encoding="utf-8") as dosya:
+            return json.load(dosya)
+
+    def desenler(self, dugum):
+        if isinstance(dugum, dict):
+            for anahtar, deger in dugum.items():
+                if anahtar == "pattern":
+                    yield deger
+                else:
+                    yield from self.desenler(deger)
+        elif isinstance(dugum, list):
+            for deger in dugum:
+                yield from self.desenler(deger)
+
+    def test_desenler_derlenir(self):
+        for ad in ("manifest.schema.json", "degisiklikler.schema.json"):
+            for desen in self.desenler(self.sema(ad)):
+                re.compile(desen)
+
+    def test_manifest_semasi_betikle_ayni(self):
+        sema = self.sema("manifest.schema.json")
+        self.assertEqual(sema["required"], list(ayna.MANIFEST_ANAHTARLARI))
+        self.assertEqual(
+            sorted(sema["properties"]),
+            sorted(ayna.MANIFEST_ANAHTARLARI + ayna.MANIFEST_ISTEGE_BAGLI),
+        )
+        self.assertEqual(sema["properties"]["surum"]["const"], ayna.MANIFEST_SURUM)
+        dosya = sema["$defs"]["dosya"]
+        self.assertEqual(dosya["required"], list(ayna.GIRDI_ANAHTARLARI))
+        self.assertEqual(sorted(dosya["properties"]), sorted(ayna.GIRDI_ANAHTARLARI))
+        self.assertEqual(dosya["properties"]["boyut"]["maximum"], ayna.AZAMI_BOYUT)
+        listeler = sema["properties"]["dosyalar"]
+        self.assertEqual(listeler["required"], [liste["anahtar"] for liste in ayna.LISTELER])
+        for liste in ayna.LISTELER:
+            ozel = listeler["properties"][liste["anahtar"]]["allOf"][1]["properties"]
+            self.assertEqual(ozel["ad"]["const"], liste["ad"])
+            self.assertEqual(ozel["kaynak_url"]["const"], liste["kaynak_url"])
+        isaretci = sema["properties"]["degisiklikler"]
+        self.assertEqual(isaretci["required"], list(ayna.DEGISIKLIK_ISARETCI_ANAHTARLARI))
+        self.assertEqual(isaretci["properties"]["ad"]["const"], ayna.DEGISIKLIK_OZETI_AD)
+        self.assertEqual(
+            isaretci["properties"]["boyut"]["maximum"], ayna.DEGISIKLIK_OZETI_AZAMI_BAYT
+        )
+
+    def test_degisiklik_semasi_betikle_ayni(self):
+        sema = self.sema("degisiklikler.schema.json")
+        self.assertEqual(sema["required"], list(ayna.DEGISIKLIK_OZETI_ANAHTARLARI))
+        self.assertEqual(sorted(sema["properties"]), sorted(ayna.DEGISIKLIK_OZETI_ANAHTARLARI))
+        self.assertEqual(sema["properties"]["surum"]["const"], ayna.DEGISIKLIK_OZETI_SURUM)
+        akis = sema["properties"]["ofac_yayinlari"]["oneOf"][1]
+        self.assertEqual(akis["properties"]["gecmis_url"]["const"], ayna.DEGISIKLIK_GECMIS_KOKU)
+        yayin = sema["$defs"]["yayin"]
+        self.assertEqual(yayin["required"], list(ayna.YAYIN_ANAHTARLARI))
+        self.assertEqual(sorted(yayin["properties"]), sorted(ayna.YAYIN_ANAHTARLARI))
+        self.assertEqual(yayin["properties"]["boyut"]["maximum"], ayna.AZAMI_BOYUT)
+        fark = sema["$defs"]["liste_farki"]
+        self.assertEqual(fark["required"], list(ayna.LISTE_FARKI_ANAHTARLARI))
+        self.assertEqual(sorted(fark["properties"]), sorted(ayna.LISTE_FARKI_ANAHTARLARI))
+        self.assertEqual(
+            sema["properties"]["liste_farki"]["propertyNames"]["enum"],
+            [liste["anahtar"] for liste in ayna.LISTELER],
+        )
+
+    def test_desenler_betikteki_ifadelerle_ayni_sonucu_verir(self):
+        manifest = self.sema("manifest.schema.json")["$defs"]
+        degisiklik = self.sema("degisiklikler.schema.json")["$defs"]["yayin"]["properties"]
+        ornekler = (
+            (manifest["etiket"]["pattern"], ayna.ETIKET_RE,
+             ["ayna-202612081815", "ayna-20261208181", "ayna-2026120818155", "ayna-٢٠٢٦١٢٠٨١٨١٥"]),
+            (manifest["zaman"]["pattern"], ayna.ISO_RE,
+             ["2026-12-08T18:15:04Z", "2026-12-08T18:15:04", "2026-12-08 18:15:04Z"]),
+            (manifest["sha256"]["pattern"], ayna.SHA256_RE, ["a" * 64, "A" * 64, "a" * 63]),
+            (degisiklik["ad"]["pattern"], ayna.DELTA_AD_RE,
+             ["ofac-delta-1118.xml", "ofac-delta-0.xml", "ofac-delta-01.xml", "ofac-delta-.xml"]),
+            (degisiklik["yayin_zamani"]["pattern"], ayna.YAYIN_ZAMANI_RE,
+             ["2026-12-08T09:01:50.442765", "2026-12-08T09:01:50", "2026-12-08T09:01:50Z"]),
+            (degisiklik["delta_tarihi"]["pattern"], ayna.DELTA_TARIHI_RE,
+             ["2026-12-08T00:00:00-05:00", "2026-12-08T00:00:00Z", "2026-12-08"]),
+            (degisiklik["yayin_turu"]["pattern"], ayna.YAYIN_TURU_RE,
+             ["Standard Action", "", "-x", "a" * 101]),
+        )
+        for desen, ifade, degerler in ornekler:
+            for deger in degerler:
+                self.assertEqual(
+                    re.fullmatch(desen, deger) is not None,
+                    ifade.fullmatch(deger) is not None,
+                    f"{desen!r} / {deger!r}",
+                )
+        # publish_date: betik strptime ile takvimi de denetler (02/30 gibi). Desen yalnız ay ve
+        # gün aralığını denetleyebilir; betiğin kabul ettiğini kabul etmesi yeterli.
+        desen = manifest["publish_date"]["pattern"]
+        ayna.tarih_coz("12/08/2026")
+        self.assertIsNotNone(re.fullmatch(desen, "12/08/2026"))
+        for deger in ("13/01/2026", "00/10/2026", "12/32/2026", "2026-12-08", "8/12/2026"):
+            with self.assertRaises(ayna.DogrulamaHatasi, msg=deger):
+                ayna.tarih_coz(deger)
+            self.assertIsNone(re.fullmatch(desen, deger), deger)
+
+    def test_uretilen_manifest_semadaki_alanlarla_ayni(self):
+        an = datetime(2026, 12, 8, 18, 15, 4, tzinfo=timezone.utc)
+        girdi = {
+            "ad": "sdn.xml",
+            "kaynak_url": ayna.LISTELER[0]["kaynak_url"],
+            "indirildi_at": "2026-12-08T18:15:01Z",
+            "sha256": "a" * 64,
+            "boyut": 1,
+            "publish_date": "12/08/2026",
+            "record_count": 0,
+            "resmi_sha256": "a" * 64,
+        }
+        manifest = ayna.manifest_olustur({"ofac:sdn": girdi}, an)
+        ayna.manifest_dogrula(manifest)
+        sema = self.sema("manifest.schema.json")
+        self.assertEqual(sorted(manifest), sorted(sema["required"]))
+        self.assertEqual(sorted(girdi), sorted(sema["$defs"]["dosya"]["required"]))
+        self.assertIsNotNone(re.fullmatch(sema["$defs"]["etiket"]["pattern"], manifest["etiket"]))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1,0 +1,147 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/hasanimer/legaluga-yaptirim-aynasi/main/schemas/manifest.schema.json",
+  "title": "Legaluga Yaptırım Aynası manifest.json",
+  "description": "Per-release manifest of the unofficial OFAC sanctions list mirror. Latest: https://github.com/hasanimer/legaluga-yaptirim-aynasi/releases/latest/download/manifest.json. The producer (scripts/ayna.py, manifest_dogrula) emits exactly the properties listed here. Consumers must ignore unknown properties: optional fields may be added without changing 'surum'. Serialized as UTF-8 JSON, indented, smaller than 16 KiB.",
+  "type": "object",
+  "required": ["surum", "etiket", "olusturuldu_at", "son_kontrol_at", "dosyalar"],
+  "properties": {
+    "surum": {
+      "description": "Manifest format version.",
+      "const": 1
+    },
+    "etiket": {
+      "description": "Release tag (UTC YYYYMMDDHHMM). Data files are at https://github.com/hasanimer/legaluga-yaptirim-aynasi/releases/download/<etiket>/<ad>.",
+      "$ref": "#/$defs/etiket"
+    },
+    "olusturuldu_at": {
+      "description": "When this release (its data files) was published. Changes only when the lists change; not a freshness signal.",
+      "$ref": "#/$defs/zaman"
+    },
+    "son_kontrol_at": {
+      "description": "Heartbeat: when the mirror last compared OFAC's official digests. Refreshed on every successful run (scheduled at least every 6 hours). Legaluga treats the mirror as stale when this is older than 48 hours. Never earlier than olusturuldu_at.",
+      "$ref": "#/$defs/zaman"
+    },
+    "dosyalar": {
+      "description": "Mirrored lists keyed by list key.",
+      "type": "object",
+      "required": ["ofac:sdn", "ofac:non_sdn"],
+      "properties": {
+        "ofac:sdn": {
+          "description": "OFAC Specially Designated Nationals and Blocked Persons list.",
+          "allOf": [
+            {"$ref": "#/$defs/dosya"},
+            {"properties": {"ad": {"const": "sdn.xml"}, "kaynak_url": {"const": "https://sanctionslistservice.ofac.treas.gov/api/download/sdn.xml"}}}
+          ]
+        },
+        "ofac:non_sdn": {
+          "description": "OFAC Non-SDN Consolidated Sanctions list.",
+          "allOf": [
+            {"$ref": "#/$defs/dosya"},
+            {"properties": {"ad": {"const": "consolidated.xml"}, "kaynak_url": {"const": "https://sanctionslistservice.ofac.treas.gov/api/download/consolidated.xml"}}}
+          ]
+        }
+      }
+    },
+    "degisiklikler": {
+      "description": "Optional pointer to the change summary asset in the same release. Absent when change data is disabled (repository variable DEGISIKLIK_VERISI=kapali) or in releases made before the feature.",
+      "type": "object",
+      "required": ["ad", "sha256", "boyut", "son_yayin_id", "yayin_sayisi"],
+      "properties": {
+        "ad": {
+          "description": "Asset name of the change summary.",
+          "const": "degisiklikler.json"
+        },
+        "sha256": {
+          "description": "SHA-256 of degisiklikler.json.",
+          "$ref": "#/$defs/sha256"
+        },
+        "boyut": {
+          "description": "Size of degisiklikler.json in bytes (at most 8 MiB).",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 8388608
+        },
+        "son_yayin_id": {
+          "description": "Newest OFAC publication id in the change summary, or null when the OFAC change feed could not be read.",
+          "type": ["integer", "null"],
+          "minimum": 1,
+          "maximum": 9999999999
+        },
+        "yayin_sayisi": {
+          "description": "Number of OFAC publications in the change summary (0 when son_yayin_id is null, at least 1 otherwise).",
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1000
+        }
+      },
+      "if": {"properties": {"son_yayin_id": {"type": "null"}}},
+      "then": {"properties": {"yayin_sayisi": {"const": 0}}},
+      "else": {"properties": {"yayin_sayisi": {"minimum": 1}}}
+    }
+  },
+  "$defs": {
+    "etiket": {
+      "type": "string",
+      "pattern": "^ayna-[0-9]{12}$"
+    },
+    "zaman": {
+      "description": "ISO 8601 UTC timestamp with second precision.",
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"
+    },
+    "sha256": {
+      "description": "Lowercase hexadecimal SHA-256.",
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "publish_date": {
+      "description": "OFAC list date as MM/DD/YYYY (U.S. order).",
+      "type": "string",
+      "pattern": "^(0[1-9]|1[0-2])/(0[1-9]|[12][0-9]|3[01])/[0-9]{4}$"
+    },
+    "dosya": {
+      "type": "object",
+      "required": ["ad", "kaynak_url", "indirildi_at", "sha256", "boyut", "publish_date", "record_count", "resmi_sha256"],
+      "properties": {
+        "ad": {
+          "description": "Release asset name (no path separators).",
+          "type": "string",
+          "pattern": "^[^./\\\\][^/\\\\]*$"
+        },
+        "kaynak_url": {
+          "description": "Official OFAC URL the file was downloaded from.",
+          "type": "string",
+          "pattern": "^https://"
+        },
+        "indirildi_at": {
+          "description": "When the download for this release finished.",
+          "$ref": "#/$defs/zaman"
+        },
+        "sha256": {
+          "description": "SHA-256 of the file; compare after download.",
+          "$ref": "#/$defs/sha256"
+        },
+        "boyut": {
+          "description": "File size in bytes; compare after download. At most 40 MiB.",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 41943040
+        },
+        "publish_date": {
+          "description": "sdnList/publshInformation/Publish_Date from the XML.",
+          "$ref": "#/$defs/publish_date"
+        },
+        "record_count": {
+          "description": "Record_Count from the XML; equals the number of sdnEntry elements.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "resmi_sha256": {
+          "description": "Official SHA-256 published by OFAC that the file was verified against. Always equal to sha256.",
+          "$ref": "#/$defs/sha256"
+        }
+      }
+    }
+  }
+}

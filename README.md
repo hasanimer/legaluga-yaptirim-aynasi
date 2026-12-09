@@ -299,6 +299,21 @@ tetiklenmeli, cron yedek olarak kalmalıdır.
    sayısı da manifestle karşılaştırılır; liste tarihi olarak `publish_date` gösterilir.
 4. `son_kontrol_at` 48 saatten eskiyse ayna kullanılmaz (Legaluga resmî kaynağı dener).
 
+## Yapay zekâ ajanları için
+
+Alan adları ve tanımlayıcılar Türkçe olduğu için dil modelleri ve kod ajanları için İngilizce,
+makinece okunur giriş noktaları vardır:
+
+- [`llms.txt`](llms.txt): verinin nasıl okunacağını özetleyen [llms.txt](https://llmstxt.org/)
+  dizini.
+- [`AGENTS.md`](AGENTS.md): veriyi okuma adımları, depo düzeni, komutlar, bozulmaması gereken
+  kurallar ve Türkçe → İngilizce terim sözlüğü. [`CLAUDE.md`](CLAUDE.md) buna yönlendirir.
+- [`schemas/manifest.schema.json`](schemas/manifest.schema.json) ve
+  [`schemas/degisiklikler.schema.json`](schemas/degisiklikler.schema.json): yayımlanan JSON
+  dosyalarının JSON Schema (2020-12) sözleşmeleri. Betik bu şemaları kullanmaz. `SemaTestleri`
+  şemaların betikteki anahtar, sabit ve sınırlarla aynı kaldığını denetler. Biçim değişirse betik,
+  şemalar, bu README ve testler birlikte güncellenmelidir.
+
 ## Yerelde çalıştırma
 
 Yalnızca Python 3 standart kütüphanesi gerekir.
@@ -374,6 +389,9 @@ A byte-for-byte mirror of the U.S. Treasury OFAC **SDN** (`sdn.xml`) and **Non-S
   small pointer (`degisiklikler`). Failure to fetch change data never blocks the mirror.
 - Legaluga reads `releases/latest/download/manifest.json`, then fetches each file by the tag in
   the manifest (never via `latest`) and checks size and SHA-256.
+- For AI agents: [`llms.txt`](llms.txt), [`AGENTS.md`](AGENTS.md) (reading recipe, invariants and
+  a Turkish → English glossary) and JSON Schemas of the published JSON files in
+  [`schemas/`](schemas/).
 - Schedule rationale: the 6-hourly floor keeps the scheduled gap between checks at 6 hours and
   assumes nothing about OFAC, so `son_kontrol_at` passes 48 hours only if no run succeeds for about
   two days; the weekday line, together with the floor, makes checks hourly during OFAC's usual
