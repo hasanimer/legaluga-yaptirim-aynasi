@@ -405,3 +405,16 @@ A byte-for-byte mirror of the U.S. Treasury OFAC **SDN** (`sdn.xml`) and **Non-S
   of the Treasury. It may be delayed or unavailable. Verify with OFAC for any compliance decision.
 - Data: U.S. Government work, public domain in the U.S. under 17 U.S.C. § 105. Scripts and docs:
   MIT licensed (see [LICENSE](LICENSE)); the license does not cover the OFAC data.
+
+
+## Gizli anahtar taraması (gitleaks)
+
+Anahtar, token ya da parola yanlışlıkla commit'lenmesin diye depoda [gitleaks](https://github.com/gitleaks/gitleaks) için bir `pre-commit` kancası vardır. Her geliştirici bir kez etkinleştirir:
+
+```bash
+pip install pre-commit        # veya: brew install pre-commit
+pre-commit install            # kancayı bu depoya kurar
+pre-commit run gitleaks --all-files   # (isteğe bağlı) mevcut dosyaları tara
+```
+
+Kanca, commit'lenecek değişiklikte gizli değer bulursa commit'i durdurur. Bulduğunuz değeri koda ya da `.env` benzeri izlenen dosyalara yazmayın; gizli değerler ortam değişkeni ya da ilgili platformun secrets yöneticisinde tutulur.
