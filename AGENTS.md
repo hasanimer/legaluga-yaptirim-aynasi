@@ -40,14 +40,17 @@ them to OFAC for compliance decisions.
 Things that are easy to get wrong:
 
 - `publish_date` is **MM/DD/YYYY** (U.S. order).
-- `olusturuldu_at` and `indirildi_at` are the time the lists last *changed*, which can be days
-  ago. They do not measure freshness. `son_kontrol_at` does.
+- `olusturuldu_at` and `indirildi_at` are the time the release was created (usually a list change,
+  sometimes a new OFAC publication or a regenerated file), which can be days ago. They do not
+  measure freshness. `son_kontrol_at` does.
 - `yayin_zamani` in `degisiklikler.json` is U.S. Eastern local time **without** an offset.
   `delta_tarihi` carries an offset.
 - Entity ids in delta files and in `eklenen` / `cikarilan` / `degisen` are `sdnEntry/uid` values
   of the OFAC XML.
-- `liste_farki.<key>.degisen` is a normalized-content diff against the previous release, so it is
-  usually much larger than the changed count in OFAC's own deltas.
+- `liste_farki.<key>.degisen` compares a normalized `sdnEntry` (namespace, whitespace and
+  sibling-order independent) against the previous release. Releases `ayna-202611182027` through
+  `ayna-202612161708` were generated before sibling-order normalization and include order-only
+  noise in `degisen`.
 - Ignore unknown JSON properties. Optional fields can be added while `surum` stays `1`.
 - Only the newest 30 releases exist. Old tags disappear.
 
@@ -58,6 +61,8 @@ Things that are easy to get wrong:
 | `scripts/ayna.py` | The whole mirror: download, validation, manifest, change data, release notes. Python 3 standard library only. |
 | `tests/test_ayna.py` | `unittest` suite. Never touches the network; download tests use a local HTTP server on 127.0.0.1. |
 | `.github/workflows/ayna.yml` | Scheduled workflow (`ayna` job publishes, `canli-tut` job keeps the schedule enabled). |
+| `.github/workflows/test.yml` | CI workflow running unit, schema and workflow invariant tests on pull requests and pushes to `main`. |
+| `.github/workflows/gitleaks.yml` | Secret-scanning workflow using a SHA-256-verified gitleaks binary. |
 | `schemas/*.schema.json` | JSON Schemas (draft 2020-12) of the published JSON assets. Keep them in sync with the script. |
 | `README.md` | Full human documentation in Turkish. |
 | `llms.txt`, `AGENTS.md`, `CLAUDE.md` | Entry points for AI agents. |
@@ -96,8 +101,9 @@ Exit codes: `0` success, `2` validation error, `3` download error, `64` usage er
 - **Backward compatibility.** Legaluga's reader (`src/lib/mcp/yaptirim-ayna.ts` in a separate
   repository) ignores unknown fields. Adding an optional field does not bump `surum`. Removing or
   renaming a field, or changing a type, is breaking.
-- **Workflow security.** Permissions are granted per job. Only steps that call `gh` get the
-  token. Actions are pinned to commit SHAs. Keep it that way.
+- **Workflow security.** Permissions are granted per job (top-level `permissions: {}`). Only steps
+  that call `gh` get the token. Actions are pinned to commit SHAs. `IsAkisiTestleri` in
+  `tests/test_ayna.py` checks these invariants across `.github/workflows/*.yml`. Keep it that way.
 - **Schedule.** The two cron lines and their rationale are documented in README.md
   ("Neden bu sıklık"). The window hours must not overlap the 6-hourly base hours.
 

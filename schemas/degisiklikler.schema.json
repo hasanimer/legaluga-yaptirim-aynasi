@@ -43,7 +43,7 @@
       ]
     },
     "liste_farki": {
-      "description": "Diff against the previous release, keyed by list key. A list is absent when there is no previous release or file. 'degisen' compares a normalized form of each sdnEntry (namespace and whitespace independent), so it also catches changes that OFAC deltas do not show per record and is usually larger than delta counts.",
+      "description": "Diff against the previous release, keyed by list key. A list is absent when there is no previous release or file. 'degisen' compares a normalized form of each sdnEntry (namespace, whitespace and sibling-order independent), so it catches content changes even when OFAC deltas do not list them per record without counting OFAC's sibling-reordering noise. Releases ayna-202611182027 through ayna-202612161708 were produced before sibling-order normalization and include order-only changes in 'degisen'.",
       "type": "object",
       "propertyNames": {"enum": ["ofac:sdn", "ofac:non_sdn"]},
       "additionalProperties": {"$ref": "#/$defs/liste_farki"}
