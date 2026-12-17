@@ -41,6 +41,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
+import xml.parsers.expat as expat
 from datetime import datetime, timedelta, timezone
 
 USER_AGENT = (
@@ -74,6 +75,7 @@ IZINLI_SUNUCULAR = frozenset(
     {"sanctionslistservice.ofac.treas.gov", "s3.us-gov-west-1.amazonaws.com"}
 )
 IZINLI_SUNUCU_SONEKLERI = (".s3.us-gov-west-1.amazonaws.com",)
+ALT_ETIKET_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 
 # Yalnız ASCII rakamlar: str.isdigit() ve \d "²" ya da "١" gibi karakterleri de kabul eder.
 ETIKET_RE = re.compile(r"ayna-[0-9]{12}")
@@ -203,6 +205,15 @@ class _GeciciHata(Exception):
     """Yeniden denenebilecek indirme hatası."""
 
 
+class _JsonDegil(Exception):
+    """200 ile gelen gövde JSON değil (bakım ya da güvenlik duvarı sayfası olabilir): yeniden
+    denenir; denemeler tükenince doğrulama hatasıdır."""
+
+
+class _KokBulundu(Exception):
+    """XML önsözünde DTD görülmeden kök öğeye ulaşıldı."""
+
+
 # --------------------------------------------------------------------------- yardımcılar
 
 
@@ -229,6 +240,69 @@ def tarih_coz(metin: str) -> datetime:
         raise DogrulamaHatasi(f"Publish_Date geçerli bir tarih değil: {metin!r}") from hata
 
 
+def _iso_gecerli_mi(metin: object) -> bool:
+    """YYYY-MM-DDTHH:MM:SSZ biçiminde ve takvim olarak geçerli bir UTC zamanı mı?"""
+    if not isinstance(metin, str) or not ISO_RE.fullmatch(metin):
+        return False
+    try:
+        datetime.strptime(metin, "%Y-%m-%dT%H:%M:%SZ")
+    except ValueError:
+        return False
+    return True
+
+
+def _yayin_zamani_gecerli_mi(metin: object) -> bool:
+    if not isinstance(metin, str) or not YAYIN_ZAMANI_RE.fullmatch(metin):
+        return False
+    try:
+        datetime.strptime(metin[:19], "%Y-%m-%dT%H:%M:%S")
+    except ValueError:
+        return False
+    return True
+
+
+def _delta_tarihi_gecerli_mi(metin: object) -> bool:
+    if not isinstance(metin, str) or not DELTA_TARIHI_RE.fullmatch(metin):
+        return False
+    try:
+        datetime.strptime(metin[:19], "%Y-%m-%dT%H:%M:%S")
+    except ValueError:
+        return False
+    if len(metin) >= 6 and metin[-6] in "+-" and metin[-3] == ":":
+        saat = int(metin[-5:-3])
+        dakika = int(metin[-2:])
+        if saat > 23 or dakika > 59:
+            return False
+    return True
+
+
+def _dtd_denetle(kaynak, on_ek: str = "XML") -> None:
+    """XML önsözünde DTD (DOCTYPE) olmadığını Expat ile denetler ve akışı başa sarar."""
+    ayristirici = expat.ParserCreate()
+
+    def dtd_reddet(*_):
+        raise DogrulamaHatasi(f"{on_ek} içinde DTD (DOCTYPE) kabul edilmez")
+
+    def kok_goruldu(*_):
+        raise _KokBulundu()
+
+    ayristirici.StartDoctypeDeclHandler = dtd_reddet
+    ayristirici.StartElementHandler = kok_goruldu
+    try:
+        while True:
+            parca = kaynak.read(4096)
+            if not parca:
+                ayristirici.Parse(b"", True)
+                break
+            ayristirici.Parse(parca, False)
+    except _KokBulundu:
+        pass
+    except expat.ExpatError as hata:
+        raise DogrulamaHatasi(f"{on_ek} iyi biçimli değil: {hata}") from hata
+    finally:
+        kaynak.seek(0)
+
+
 def _tamsayi_mi(deger: object) -> bool:
     return isinstance(deger, int) and not isinstance(deger, bool)
 
@@ -252,6 +326,8 @@ def _atomik_yaz(yol: str, veri: bytes) -> None:
 
 def resmi_adres_mi(url: str) -> bool:
     """Adres https mi ve sunucusu izin listesinde mi (varsayılan 443 portu, kullanıcı bilgisi yok)?"""
+    if not isinstance(url, str) or not url or any(ord(c) <= 0x20 or ord(c) == 0x7F for c in url):
+        return False
     try:
         parca = urllib.parse.urlsplit(url)
         port = parca.port
@@ -262,14 +338,27 @@ def resmi_adres_mi(url: str) -> bool:
     if port not in (None, 443):
         return False
     sunucu = (parca.hostname or "").lower()
-    return sunucu in IZINLI_SUNUCULAR or sunucu.endswith(IZINLI_SUNUCU_SONEKLERI)
+    if sunucu in IZINLI_SUNUCULAR:
+        return True
+    for sonek in IZINLI_SUNUCU_SONEKLERI:
+        if sunucu.endswith(sonek):
+            on_ek = sunucu[: -len(sonek)]
+            if on_ek and all(ALT_ETIKET_RE.fullmatch(etiket) for etiket in on_ek.split(".")):
+                return True
+    return False
 
 
 def _adres_ozeti(url: str) -> str:
-    """Günlüğe yazılacak adres: sorgu dizgesi (imzalı S3 adresindeki imza) atılır."""
+    """Günlüğe yazılacak adres: kullanıcı bilgisi, sorgu dizgesi (S3 imzası) ve parça atılır."""
     try:
         parca = urllib.parse.urlsplit(url)
-        return urllib.parse.urlunsplit((parca.scheme, parca.netloc, parca.path, "", ""))
+        port = parca.port
+        if parca.hostname:
+            sunucu = f"[{parca.hostname}]" if ":" in parca.hostname else parca.hostname
+            netloc = f"{sunucu}:{port}" if port is not None else sunucu
+        else:
+            netloc = ""
+        return urllib.parse.urlunsplit((parca.scheme, netloc, parca.path, "", ""))
     except ValueError:
         return "<çözülemeyen adres>"
 
@@ -365,11 +454,12 @@ def indir(
     denenmez.
     """
     son_hata: object = None
+    adres = _adres_ozeti(url)
     for deneme in range(yeniden_deneme + 1):
         if deneme:
             bekle = beklemeler[min(deneme - 1, len(beklemeler) - 1)] if beklemeler else 0
             print(
-                f"ayna: {url} yeniden deneniyor ({deneme}/{yeniden_deneme}, {bekle} sn sonra): "
+                f"ayna: {adres} yeniden deneniyor ({deneme}/{yeniden_deneme}, {bekle} sn sonra): "
                 f"{son_hata}",
                 file=sys.stderr,
             )
@@ -385,12 +475,46 @@ def indir(
             if hata.code in (408, 425, 429) or hata.code >= 500:
                 son_hata = f"HTTP {hata.code}"
                 continue
-            raise IndirmeHatasi(f"{url}: HTTP {hata.code} (kalıcı hata)") from hata
+            raise IndirmeHatasi(f"{adres}: HTTP {hata.code} (kalıcı hata)") from hata
         except (_GeciciHata, urllib.error.URLError, http.client.HTTPException, OSError) as hata:
             _sil(hedef)
             son_hata = f"{type(hata).__name__}: {hata}"
             continue
-    raise IndirmeHatasi(f"{url}: {yeniden_deneme + 1} denemede indirilemedi ({son_hata})")
+    raise IndirmeHatasi(f"{adres}: {yeniden_deneme + 1} denemede indirilemedi ({son_hata})")
+
+
+def _tekrarla(is_, aciklama: str, *, yeniden_deneme: int, beklemeler: tuple, uyku):
+    """is_()'i indir() ile aynı kuralla yeniden dener: ağ hatası, 408/425/429 ve 5xx; ayrıca
+    JSON olmayan 200 yanıtı (son denemede de öyleyse doğrulama hatası)."""
+    son_hata: object = None
+    for deneme in range(yeniden_deneme + 1):
+        if deneme:
+            bekle = beklemeler[min(deneme - 1, len(beklemeler) - 1)] if beklemeler else 0
+            print(
+                f"ayna: {aciklama} yeniden deneniyor ({deneme}/{yeniden_deneme}, {bekle} sn sonra): "
+                f"{son_hata}",
+                file=sys.stderr,
+            )
+            uyku(bekle)
+        try:
+            return is_()
+        except AynaHatasi:
+            raise
+        except urllib.error.HTTPError as hata:
+            hata.close()
+            if hata.code in (408, 425, 429) or hata.code >= 500:
+                son_hata = f"HTTP {hata.code}"
+                continue
+            raise IndirmeHatasi(f"{aciklama}: HTTP {hata.code}") from hata
+        except _JsonDegil as hata:
+            son_hata = hata
+            continue
+        except (urllib.error.URLError, http.client.HTTPException, OSError) as hata:
+            son_hata = f"{type(hata).__name__}: {hata}"
+            continue
+    if isinstance(son_hata, _JsonDegil):
+        raise DogrulamaHatasi(str(son_hata))
+    raise IndirmeHatasi(f"{aciklama} {yeniden_deneme + 1} denemede alınamadı ({son_hata})")
 
 
 def _resmi_ozet_bir_kez(url: str, dosya_adi: str, zaman_asimi: float, adres_denetimi) -> dict:
@@ -404,10 +528,13 @@ def _resmi_ozet_bir_kez(url: str, dosya_adi: str, zaman_asimi: float, adres_dene
         headers={
             "User-Agent": USER_AGENT,
             "Accept": "application/json",
+            "Accept-Encoding": "identity",
             "Content-Type": "application/json",
         },
     )
     with acici.open(istek, timeout=zaman_asimi) as yanit:
+        if not adres_denetimi(yanit.geturl()):
+            raise DogrulamaHatasi(f"izin verilmeyen son özet adresi: {_adres_ozeti(yanit.geturl())}")
         if yanit.getcode() != 200:
             raise IndirmeHatasi(f"resmî özet: beklenmeyen HTTP durumu {yanit.getcode()}")
         veri = yanit.read(RESMI_OZET_AZAMI_BAYT + 1)
@@ -420,7 +547,7 @@ def _resmi_ozet_bir_kez(url: str, dosya_adi: str, zaman_asimi: float, adres_dene
     try:
         kayitlar = json.loads(veri.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as hata:
-        raise bicim("JSON değil") from hata
+        raise _JsonDegil(str(bicim("JSON değil"))) from hata
     if not isinstance(kayitlar, list):
         raise bicim("liste değil")
     eslesen = [
@@ -441,6 +568,10 @@ def _resmi_ozet_bir_kez(url: str, dosya_adi: str, zaman_asimi: float, adres_dene
     boyut = kayit.get("size")
     if not _tamsayi_mi(boyut) or boyut <= 0:
         raise bicim(f"{dosya_adi} size geçersiz")
+    if boyut > AZAMI_BOYUT:
+        raise DogrulamaHatasi(
+            f"{dosya_adi} resmî boyutu ({boyut} bayt) {AZAMI_BOYUT} bayt sınırını aşıyor"
+        )
     return {"sha256": sha256.lower(), "boyut": boyut}
 
 
@@ -456,25 +587,12 @@ def resmi_ozet_al(
     """OFAC'ın listedeki dosya için yayımladığı resmî SHA-256 ve boyutu döner."""
     # "resmi_ozet_url" yalnızca testler içindir.
     url = liste.get("resmi_ozet_url", RESMI_OZET_KOKU + liste["resmi_liste"])
-    son_hata: object = None
-    for deneme in range(yeniden_deneme + 1):
-        if deneme:
-            uyku(beklemeler[min(deneme - 1, len(beklemeler) - 1)] if beklemeler else 0)
-        try:
-            return _resmi_ozet_bir_kez(url, liste["resmi_dosya"], zaman_asimi, adres_denetimi)
-        except AynaHatasi:
-            raise
-        except urllib.error.HTTPError as hata:
-            hata.close()
-            if hata.code in (408, 425, 429) or hata.code >= 500:
-                son_hata = f"HTTP {hata.code}"
-                continue
-            raise IndirmeHatasi(f"resmî özet ({liste['resmi_liste']}): HTTP {hata.code}") from hata
-        except (urllib.error.URLError, http.client.HTTPException, OSError) as hata:
-            son_hata = f"{type(hata).__name__}: {hata}"
-            continue
-    raise IndirmeHatasi(
-        f"resmî özet ({liste['resmi_liste']}) {yeniden_deneme + 1} denemede alınamadı ({son_hata})"
+    return _tekrarla(
+        lambda: _resmi_ozet_bir_kez(url, liste["resmi_dosya"], zaman_asimi, adres_denetimi),
+        f"resmî özet ({liste['resmi_liste']})",
+        yeniden_deneme=yeniden_deneme,
+        beklemeler=beklemeler,
+        uyku=uyku,
     )
 
 
@@ -498,13 +616,16 @@ def dogrula_xml(
     kok = None
     yayin_bilgisi = 0
     publish_date = None
+    publish_date_sayisi = 0
     record_count_metni = None
+    record_count_sayisi = 0
     giris_sayisi = 0
     try:
         kaynak = open(yol, "rb")
     except OSError as hata:
         raise DogrulamaHatasi(f"dosya açılamadı: {hata}") from hata
     try:
+        _dtd_denetle(kaynak, "XML")
         for olay, oge in ET.iterparse(kaynak, events=("start", "end")):
             if olay == "start":
                 derinlik += 1
@@ -524,8 +645,10 @@ def dogrula_xml(
                     for cocuk in oge:
                         cocuk_adi = _yerel_ad(cocuk.tag)
                         if cocuk_adi == "Publish_Date":
+                            publish_date_sayisi += 1
                             publish_date = (cocuk.text or "").strip()
                         elif cocuk_adi == "Record_Count":
+                            record_count_sayisi += 1
                             record_count_metni = (cocuk.text or "").strip()
                 # İşlenen alt ağacı bırak; bellek kullanımı kayıt sayısından bağımsız kalır.
                 kok.clear()
@@ -539,6 +662,10 @@ def dogrula_xml(
         raise DogrulamaHatasi("XML kök öğesi yok")
     if yayin_bilgisi != 1:
         raise DogrulamaHatasi(f"publshInformation öğesi {yayin_bilgisi} kez bulundu (1 beklenir)")
+    if publish_date_sayisi > 1:
+        raise DogrulamaHatasi(
+            f"Publish_Date öğesi {publish_date_sayisi} kez bulundu (1 beklenir)"
+        )
     if not publish_date:
         raise DogrulamaHatasi("Publish_Date yok veya boş")
     yayin_tarihi = tarih_coz(publish_date)
@@ -550,6 +677,10 @@ def dogrula_xml(
             raise DogrulamaHatasi(
                 f"Publish_Date ileri tarihli: {publish_date} (en geç {en_gec:%m/%d/%Y} kabul edilir)"
             )
+    if record_count_sayisi > 1:
+        raise DogrulamaHatasi(
+            f"Record_Count öğesi {record_count_sayisi} kez bulundu (1 beklenir)"
+        )
     if not record_count_metni or not RAKAM_RE.fullmatch(record_count_metni):
         raise DogrulamaHatasi(f"Record_Count tamsayı değil: {record_count_metni!r}")
     record_count = int(record_count_metni)
@@ -614,28 +745,6 @@ def onceki_ile_karsilastir(dosyalar: dict, onceki: dict) -> None:
 # --------------------------------------------------------------------------- değişiklik verisi
 
 
-def _tekrarla(is_, aciklama: str, *, yeniden_deneme: int, beklemeler: tuple, uyku):
-    """is_()'i indir() ile aynı kuralla yeniden dener: ağ hatası, 408/425/429 ve 5xx."""
-    son_hata: object = None
-    for deneme in range(yeniden_deneme + 1):
-        if deneme:
-            uyku(beklemeler[min(deneme - 1, len(beklemeler) - 1)] if beklemeler else 0)
-        try:
-            return is_()
-        except AynaHatasi:
-            raise
-        except urllib.error.HTTPError as hata:
-            hata.close()
-            if hata.code in (408, 425, 429) or hata.code >= 500:
-                son_hata = f"HTTP {hata.code}"
-                continue
-            raise IndirmeHatasi(f"{aciklama}: HTTP {hata.code}") from hata
-        except (urllib.error.URLError, http.client.HTTPException, OSError) as hata:
-            son_hata = f"{type(hata).__name__}: {hata}"
-            continue
-    raise IndirmeHatasi(f"{aciklama} {yeniden_deneme + 1} denemede alınamadı ({son_hata})")
-
-
 def _json_getir(url: str, azami: int, zaman_asimi: float, adres_denetimi) -> object:
     if not adres_denetimi(url):
         raise DogrulamaHatasi(f"izin verilmeyen adres: {_adres_ozeti(url)}")
@@ -659,7 +768,7 @@ def _json_getir(url: str, azami: int, zaman_asimi: float, adres_denetimi) -> obj
     try:
         return json.loads(veri.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as hata:
-        raise DogrulamaHatasi(f"{_adres_ozeti(url)} yanıtı JSON değil") from hata
+        raise _JsonDegil(f"{_adres_ozeti(url)} yanıtı JSON değil") from hata
 
 
 def yayin_gecmisi_al(
@@ -701,7 +810,7 @@ def yayin_gecmisi_al(
             zaman = kayit.get("datePublished")
             if not _tamsayi_mi(yayin_id) or not 0 < yayin_id < 10**10:
                 raise bicim(f"publicationID {yayin_id!r}")
-            if not isinstance(zaman, str) or not YAYIN_ZAMANI_RE.fullmatch(zaman):
+            if not _yayin_zamani_gecerli_mi(zaman):
                 raise bicim(f"datePublished {zaman!r}")
             if yayin_id in yayinlar:
                 raise bicim(f"publicationID {yayin_id} tekrar ediyor")
@@ -730,7 +839,9 @@ def delta_dogrula(yol: str, yayin_zamani: str) -> dict:
     yayin_bilgisi = 0
     entities = 0
     tarih = None
+    tarih_sayisi = 0
     tur = None
+    tur_sayisi = 0
     kumeler: dict[str | None, list[int]] = {"add": [], "remove": [], None: []}
     gorulen: set[int] = set()
     try:
@@ -738,6 +849,7 @@ def delta_dogrula(yol: str, yayin_zamani: str) -> dict:
     except OSError as hata:
         raise DogrulamaHatasi(f"delta dosyası açılamadı: {hata}") from hata
     try:
+        _dtd_denetle(kaynak, "delta XML")
         for olay, oge in ET.iterparse(kaynak, events=("start", "end")):
             if olay == "start":
                 derinlik += 1
@@ -768,8 +880,10 @@ def delta_dogrula(yol: str, yayin_zamani: str) -> dict:
                     for cocuk in oge:
                         cocuk_adi = _yerel_ad(cocuk.tag)
                         if cocuk_adi == "datePublished":
+                            tarih_sayisi += 1
                             tarih = (cocuk.text or "").strip()
                         elif cocuk_adi == "publicationType":
+                            tur_sayisi += 1
                             tur = (cocuk.text or "").strip()
                 elif ad == "entities":
                     entities += 1
@@ -786,12 +900,16 @@ def delta_dogrula(yol: str, yayin_zamani: str) -> dict:
         raise DogrulamaHatasi(f"delta publicationInfo öğesi {yayin_bilgisi} kez bulundu")
     if entities != 1:
         raise DogrulamaHatasi(f"delta entities öğesi {entities} kez bulundu")
-    if not tarih or not DELTA_TARIHI_RE.fullmatch(tarih):
+    if tarih_sayisi > 1:
+        raise DogrulamaHatasi(f"delta datePublished öğesi {tarih_sayisi} kez bulundu")
+    if not _delta_tarihi_gecerli_mi(tarih):
         raise DogrulamaHatasi(f"delta datePublished geçersiz: {tarih!r}")
     if tarih[:10] != yayin_zamani[:10]:
         raise DogrulamaHatasi(
             f"delta datePublished ({tarih}) yayının gününe ({yayin_zamani[:10]}) uymuyor"
         )
+    if tur_sayisi > 1:
+        raise DogrulamaHatasi(f"delta publicationType öğesi {tur_sayisi} kez bulundu")
     if not tur or not YAYIN_TURU_RE.fullmatch(tur):
         raise DogrulamaHatasi(f"delta publicationType geçersiz: {tur!r}")
     return {
@@ -803,22 +921,29 @@ def delta_dogrula(yol: str, yayin_zamani: str) -> dict:
     }
 
 
-def _normal_bicim(oge) -> list:
-    """sdnEntry alt ağacının ad alanından ve girintiden bağımsız biçimi."""
-    return [
-        _yerel_ad(oge.tag),
-        sorted((_yerel_ad(anahtar), deger) for anahtar, deger in oge.attrib.items()),
-        (oge.text or "").strip(),
-        [_normal_bicim(cocuk) for cocuk in oge],
-    ]
+def _normal_bicim(oge) -> str:
+    """sdnEntry alt ağacının ad alanından, girintiden ve kardeş sırasından bağımsız JSON metni."""
+    bas = json.dumps(
+        [
+            _yerel_ad(oge.tag),
+            sorted((_yerel_ad(anahtar), deger) for anahtar, deger in oge.attrib.items()),
+            (oge.text or "").strip(),
+        ],
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    # Alt ağaçlar kendi metinlerine göre sıralanır; aynı kardeşler (tekrarlar) korunur.
+    cocuklar = sorted(_normal_bicim(cocuk) for cocuk in oge)
+    return f"{bas[:-1]},[{','.join(cocuklar)}]]"
 
 
 def kayit_ozetleri(yol: str) -> dict:
     """OFAC XML'indeki her sdnEntry için {uid: normalize kaydın sha256'sı} döner.
 
-    Normalize kayıt: öğe adları ad alanı öneki olmadan, öznitelikler sıralı, metinler kırpılmış,
-    alt öğeler belge sırasında. Girinti ve ad alanı değişikliği kaydı "değişmiş" yapmaz; alt
-    öğelerin sırası değişirse yapar.
+    Normalize kayıt: öğe adları ad alanı öneki olmadan, öznitelikler ve kardeş alt öğeler sıralı,
+    metinler kırpılmış. Girinti, ad alanı ve kardeş sırası değişikliği kaydı "değişmiş" yapmaz:
+    OFAC dosyayı her yayında yeniden üretirken liste öğelerinin (ör. idList altındaki id'lerin)
+    sırasını değiştirir; sıra anlam taşımaz.
     """
     derinlik = 0
     kok = None
@@ -828,6 +953,7 @@ def kayit_ozetleri(yol: str) -> dict:
     except OSError as hata:
         raise DogrulamaHatasi(f"dosya açılamadı: {hata}") from hata
     try:
+        _dtd_denetle(kaynak, "XML")
         for olay, oge in ET.iterparse(kaynak, events=("start", "end")):
             if olay == "start":
                 derinlik += 1
@@ -840,15 +966,14 @@ def kayit_ozetleri(yol: str) -> dict:
                 if _yerel_ad(oge.tag) == "sdnEntry":
                     uidler = [c for c in oge if _yerel_ad(c.tag) == "uid"]
                     metin = (uidler[0].text or "").strip() if len(uidler) == 1 else ""
-                    if not RAKAM_RE.fullmatch(metin):
-                        raise DogrulamaHatasi(f"sdnEntry uid'i tek ve tamsayı değil: {metin!r}")
+                    if not RAKAM_RE.fullmatch(metin) or metin.startswith("0"):
+                        raise DogrulamaHatasi(
+                            f"sdnEntry uid'i tek ve pozitif tamsayı değil: {metin!r}"
+                        )
                     uid = int(metin)
                     if uid in ozetler:
                         raise DogrulamaHatasi(f"sdnEntry uid {uid} tekrar ediyor")
-                    normal = json.dumps(
-                        _normal_bicim(oge), ensure_ascii=False, separators=(",", ":")
-                    )
-                    ozetler[uid] = hashlib.sha256(normal.encode("utf-8")).hexdigest()
+                    ozetler[uid] = hashlib.sha256(_normal_bicim(oge).encode("utf-8")).hexdigest()
                 kok.clear()
             derinlik -= 1
     except ET.ParseError as hata:
@@ -1017,7 +1142,20 @@ def _uid_listesi_mi(deger: object) -> bool:
     )
 
 
-def degisiklik_ozeti_dogrula(ozet: object, etiket: str | None = None) -> None:
+def _uid_listeleri_ayrik_mi(kayit: dict) -> bool:
+    eklenen = set(kayit["eklenen"])
+    cikarilan = set(kayit["cikarilan"])
+    degisen = set(kayit["degisen"])
+    return not (eklenen & cikarilan or eklenen & degisen or cikarilan & degisen)
+
+
+def degisiklik_ozeti_dogrula(
+    ozet: object,
+    etiket: str | None = None,
+    *,
+    olusturuldu_at: str | None = None,
+    beklenen_anahtarlar=None,
+) -> None:
     """degisiklikler.json'un sözleşmeye uyduğunu denetler; uymazsa DogrulamaHatasi."""
 
     def hata(mesaj: str) -> DogrulamaHatasi:
@@ -1031,8 +1169,10 @@ def degisiklik_ozeti_dogrula(ozet: object, etiket: str | None = None) -> None:
         raise hata(f"etiket {ozet['etiket']!r}")
     if etiket is not None and ozet["etiket"] != etiket:
         raise hata(f"etiket {ozet['etiket']} manifestteki {etiket} değil")
-    if not isinstance(ozet["olusturuldu_at"], str) or not ISO_RE.fullmatch(ozet["olusturuldu_at"]):
+    if not _iso_gecerli_mi(ozet["olusturuldu_at"]):
         raise hata("olusturuldu_at")
+    if olusturuldu_at is not None and ozet["olusturuldu_at"] != olusturuldu_at:
+        raise hata(f"olusturuldu_at {ozet['olusturuldu_at']} manifestteki {olusturuldu_at} değil")
     if not isinstance(ozet["uyarilar"], list) or not all(
         isinstance(u, str) for u in ozet["uyarilar"]
     ):
@@ -1047,6 +1187,7 @@ def degisiklik_ozeti_dogrula(ozet: object, etiket: str | None = None) -> None:
         if not isinstance(yayinlar, list) or not yayinlar:
             raise hata("ofac_yayinlari.yayinlar boş ya da liste değil")
         adlar = set()
+        ozetler_gorulen = set()
         onceki_id = None
         for yayin in yayinlar:
             if not isinstance(yayin, dict) or sorted(yayin) != sorted(YAYIN_ANAHTARLARI):
@@ -1064,29 +1205,35 @@ def degisiklik_ozeti_dogrula(ozet: object, etiket: str | None = None) -> None:
             adlar.add(yayin["ad"])
             if yayin["kaynak_url"] != f"{DEGISIKLIK_DELTA_KOKU}{yayin_id}":
                 raise hata(f"yayın {yayin_id} kaynak_url")
-            if not isinstance(yayin["yayin_zamani"], str) or not YAYIN_ZAMANI_RE.fullmatch(
-                yayin["yayin_zamani"]
-            ):
+            if not _yayin_zamani_gecerli_mi(yayin["yayin_zamani"]):
                 raise hata(f"yayın {yayin_id} yayin_zamani")
-            if not isinstance(yayin["delta_tarihi"], str) or not DELTA_TARIHI_RE.fullmatch(
-                yayin["delta_tarihi"]
-            ):
+            if not _delta_tarihi_gecerli_mi(yayin["delta_tarihi"]):
                 raise hata(f"yayın {yayin_id} delta_tarihi")
+            if yayin["delta_tarihi"][:10] != yayin["yayin_zamani"][:10]:
+                raise hata(f"yayın {yayin_id} delta_tarihi yayin_zamani gününe uymuyor")
             if not isinstance(yayin["yayin_turu"], str) or not YAYIN_TURU_RE.fullmatch(
                 yayin["yayin_turu"]
             ):
                 raise hata(f"yayın {yayin_id} yayin_turu")
             if not isinstance(yayin["sha256"], str) or not SHA256_RE.fullmatch(yayin["sha256"]):
                 raise hata(f"yayın {yayin_id} sha256")
+            if yayin["sha256"] in ozetler_gorulen:
+                raise hata(f"yayın {yayin_id} sha256 tekrar ediyor")
+            ozetler_gorulen.add(yayin["sha256"])
             if not _tamsayi_mi(yayin["boyut"]) or not 0 < yayin["boyut"] <= AZAMI_BOYUT:
                 raise hata(f"yayın {yayin_id} boyut")
             for alan in ("eklenen", "cikarilan", "degisen"):
                 if not _uid_listesi_mi(yayin[alan]):
                     raise hata(f"yayın {yayin_id} {alan}")
+            if not _uid_listeleri_ayrik_mi(yayin):
+                raise hata(f"yayın {yayin_id} uid listeleri kesişiyor")
     farklar = ozet["liste_farki"]
     if not isinstance(farklar, dict):
         raise hata("liste_farki nesne değil")
+    izinli_anahtarlar = set(beklenen_anahtarlar) if beklenen_anahtarlar is not None else None
     for anahtar, fark in farklar.items():
+        if izinli_anahtarlar is not None and anahtar not in izinli_anahtarlar:
+            raise hata(f"liste_farki.{anahtar} bilinmeyen liste")
         if not isinstance(fark, dict) or sorted(fark) != sorted(LISTE_FARKI_ANAHTARLARI):
             raise hata(f"liste_farki.{anahtar} alanları")
         if not isinstance(fark["onceki_etiket"], str) or not ETIKET_RE.fullmatch(
@@ -1104,6 +1251,8 @@ def degisiklik_ozeti_dogrula(ozet: object, etiket: str | None = None) -> None:
         for alan in ("eklenen", "cikarilan", "degisen"):
             if not _uid_listesi_mi(fark[alan]):
                 raise hata(f"liste_farki.{anahtar}.{alan}")
+        if not _uid_listeleri_ayrik_mi(fark):
+            raise hata(f"liste_farki.{anahtar} uid listeleri kesişiyor")
         if fark["onceki_sha256"] == fark["sha256"] and (
             fark["eklenen"] or fark["cikarilan"] or fark["degisen"]
         ):
@@ -1139,13 +1288,9 @@ def manifest_dogrula(manifest: object, beklenen_anahtarlar=None) -> None:
         raise hata(f"surum {manifest['surum']!r}")
     if not isinstance(manifest["etiket"], str) or not ETIKET_RE.fullmatch(manifest["etiket"]):
         raise hata(f"etiket {manifest['etiket']!r}")
-    if not isinstance(manifest["olusturuldu_at"], str) or not ISO_RE.fullmatch(
-        manifest["olusturuldu_at"]
-    ):
+    if not _iso_gecerli_mi(manifest["olusturuldu_at"]):
         raise hata(f"olusturuldu_at {manifest['olusturuldu_at']!r}")
-    if not isinstance(manifest["son_kontrol_at"], str) or not ISO_RE.fullmatch(
-        manifest["son_kontrol_at"]
-    ):
+    if not _iso_gecerli_mi(manifest["son_kontrol_at"]):
         raise hata(f"son_kontrol_at {manifest['son_kontrol_at']!r}")
     if manifest["son_kontrol_at"] < manifest["olusturuldu_at"]:
         raise hata("son_kontrol_at olusturuldu_at'tan önce")
@@ -1168,11 +1313,11 @@ def manifest_dogrula(manifest: object, beklenen_anahtarlar=None) -> None:
             "https://"
         ):
             raise hata(f"{anahtar}.kaynak_url")
-        if not isinstance(girdi["indirildi_at"], str) or not ISO_RE.fullmatch(girdi["indirildi_at"]):
+        if not _iso_gecerli_mi(girdi["indirildi_at"]):
             raise hata(f"{anahtar}.indirildi_at {girdi['indirildi_at']!r}")
         if not isinstance(girdi["sha256"], str) or not SHA256_RE.fullmatch(girdi["sha256"]):
             raise hata(f"{anahtar}.sha256")
-        if not _tamsayi_mi(girdi["boyut"]) or girdi["boyut"] <= 0:
+        if not _tamsayi_mi(girdi["boyut"]) or not (0 < girdi["boyut"] <= AZAMI_BOYUT):
             raise hata(f"{anahtar}.boyut {girdi['boyut']!r}")
         try:
             tarih_coz(girdi["publish_date"])
@@ -1276,6 +1421,12 @@ def _degisiklik_notlari(ozet: dict) -> list:
                 f"| {yayin['yayin_id']} | {yayin['yayin_zamani'][:16]} | {yayin['yayin_turu']} "
                 f"| {len(yayin['eklenen'])} | {len(yayin['cikarilan'])} | {len(yayin['degisen'])} |"
             )
+        if len(akis["yayinlar"]) > 10:
+            satirlar += [
+                "",
+                f"Tabloda en yeni 10 yayın gösterilir; {len(akis['yayinlar'])} yayının tamamı "
+                f"`{DEGISIKLIK_OZETI_AD}` içindedir.",
+            ]
     if ozet["liste_farki"]:
         satirlar += ["", "Önceki sürüme göre uid farkı:", ""]
         for anahtar, fark in ozet["liste_farki"].items():
@@ -1362,7 +1513,12 @@ def yayin_dosyalari(dizin: str) -> list:
             ozet = json.loads(veri.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as hata:
             raise DogrulamaHatasi(f"{isaretci['ad']} geçerli UTF-8 JSON değil") from hata
-        degisiklik_ozeti_dogrula(ozet, manifest["etiket"])
+        degisiklik_ozeti_dogrula(
+            ozet,
+            manifest["etiket"],
+            olusturuldu_at=manifest["olusturuldu_at"],
+            beklenen_anahtarlar=manifest["dosyalar"],
+        )
         yayinlar = (ozet["ofac_yayinlari"] or {}).get("yayinlar") or []
         son = yayinlar[0]["yayin_id"] if yayinlar else None
         if (son, len(yayinlar)) != (isaretci["son_yayin_id"], isaretci["yayin_sayisi"]):
@@ -1448,15 +1604,16 @@ def _hata_bildir(hata: AynaHatasi) -> int:
     print(f"ayna: HATA (çıkış {hata.cikis_kodu}): {hata}", file=sys.stderr)
     if os.environ.get("GITHUB_ACTIONS") == "true":
         tur = "doğrulama" if hata.cikis_kodu == CIKIS_DOGRULAMA else "indirme"
-        tek_satir = str(hata).replace("\n", " ")
+        tek_satir = " ".join(str(hata).split())
         print(f"::error title=Yaptırım aynası {tur} hatası::{tek_satir}")
     return hata.cikis_kodu
 
 
 def _uyari_bildir(mesaj: str) -> None:
-    print(f"ayna: UYARI: {mesaj}", file=sys.stderr)
+    tek_satir = " ".join(str(mesaj).split())
+    print(f"ayna: UYARI: {tek_satir}", file=sys.stderr)
     if os.environ.get("GITHUB_ACTIONS") == "true":
-        print(f"::warning title=Yaptırım aynası::{mesaj}")
+        print(f"::warning title=Yaptırım aynası::{tek_satir}")
 
 
 def main(
@@ -1521,8 +1678,11 @@ def main(
             onceki is not None
             and sorted(onceki["dosyalar"]) == sorted(anahtarlar)
             and all(
-                onceki["dosyalar"][anahtar]["sha256"] == resmi[anahtar]["sha256"]
-                for anahtar in anahtarlar
+                onceki["dosyalar"][liste["anahtar"]]["sha256"] == resmi[liste["anahtar"]]["sha256"]
+                and onceki["dosyalar"][liste["anahtar"]]["boyut"]
+                == resmi[liste["anahtar"]]["boyut"]
+                and onceki["dosyalar"][liste["anahtar"]]["ad"] == liste["ad"]
+                for liste in listeler
             )
         )
         # Yeni bir OFAC yayını dosyalar aynıyken de yeni sürüm gerektirir; önceki manifestte
@@ -1612,7 +1772,7 @@ def main(
             for mesaj in fark_uyarilari:
                 _uyari_bildir(mesaj)
             uyarilar += fark_uyarilari
-            degisiklik_ozeti = {
+            aday_ozet = {
                 "surum": DEGISIKLIK_OZETI_SURUM,
                 "etiket": manifest["etiket"],
                 "olusturuldu_at": manifest["olusturuldu_at"],
@@ -1624,15 +1784,32 @@ def main(
                 "liste_farki": farklar,
                 "uyarilar": uyarilar,
             }
-            degisiklik_ozeti_dogrula(degisiklik_ozeti, manifest["etiket"])
-            degisiklik_verisi = degisiklik_ozeti_baytlari(degisiklik_ozeti)
-            manifest["degisiklikler"] = {
-                "ad": DEGISIKLIK_OZETI_AD,
-                "sha256": hashlib.sha256(degisiklik_verisi).hexdigest(),
-                "boyut": len(degisiklik_verisi),
-                "son_yayin_id": yayinlar[0]["yayin_id"] if yayinlar else None,
-                "yayin_sayisi": len(yayinlar or []),
-            }
+            try:
+                degisiklik_ozeti_dogrula(
+                    aday_ozet,
+                    manifest["etiket"],
+                    olusturuldu_at=manifest["olusturuldu_at"],
+                    beklenen_anahtarlar=anahtarlar,
+                )
+                degisiklik_verisi = degisiklik_ozeti_baytlari(aday_ozet)
+            except AynaHatasi as hata:
+                # Değişiklik verisi isteğe bağlıdır: özet doğrulama ya da 8 MiB sınırında
+                # takılırsa uyarı verilir, delta dosyaları bırakılır ve ayna yine yayımlar.
+                _uyari_bildir(_kisa(f"değişiklik özeti üretilemedi: {hata}"))
+                for gecici, _ in delta_dosyalari:
+                    _sil(gecici)
+                delta_dosyalari = []
+                degisiklik_ozeti = None
+                degisiklik_verisi = None
+            else:
+                degisiklik_ozeti = aday_ozet
+                manifest["degisiklikler"] = {
+                    "ad": DEGISIKLIK_OZETI_AD,
+                    "sha256": hashlib.sha256(degisiklik_verisi).hexdigest(),
+                    "boyut": len(degisiklik_verisi),
+                    "son_yayin_id": yayinlar[0]["yayin_id"] if yayinlar else None,
+                    "yayin_sayisi": len(yayinlar or []),
+                }
         manifest_dogrula(manifest, anahtarlar)
         manifest_verisi = manifest_baytlari(manifest)
 

@@ -82,7 +82,7 @@ dosyaları indirebiliyor.
 | Alan | Anlamı |
 |---|---|
 | `surum` | Manifest biçiminin sürümü (şu an `1`). |
-| `etiket` | Release etiketi, `^ayna-\d{12}$` (UTC yıl-ay-gün-saat-dakika). |
+| `etiket` | Release etiketi, `^ayna-[0-9]{12}$` (UTC yıl-ay-gün-saat-dakika). |
 | `olusturuldu_at` | Sürümün (dosyaların) yayımlandığı an (ISO 8601, UTC). |
 | `son_kontrol_at` | Aynanın OFAC'ın resmî özetlerini en son karşılaştırdığı an (nabız); her başarılı çalıştırmada yenilenir. |
 | `dosyalar.<anahtar>.ad` | Release'teki dosya adı. |
@@ -96,12 +96,15 @@ dosyaları indirebiliyor.
 Anahtarlar (`ofac:sdn`, `ofac:non_sdn`) Legaluga'nın yaptırım modülündeki liste anahtarlarıyla
 aynıdır.
 
-> **Tazelik ölçütü `son_kontrol_at`'tir.** `olusturuldu_at` ve `indirildi_at` listenin **son
-> değiştiği** çalıştırmanın zamanıdır; OFAC günlerce yayın yapmayabileceği için sağlıklı bir
-> aynada da günlerce eski olabilir. `son_kontrol_at` ise her başarılı çalıştırmada (planlı olarak
-> en geç 6 saatte bir; GitHub'ın gecikmeleri yüzünden pratikte daha seyrek, bkz.
-> [neden bu sıklık](#neden-bu-sıklık)) yenilenir; bu alan da eskiyorsa ayna çalışmıyordur.
-> Listenin tarihi `publish_date`'tir.
+> **Tazelik ölçütü `son_kontrol_at`'tir.** `olusturuldu_at` ve `indirildi_at` bu **sürümün
+> oluşturulduğu** çalıştırmanın zamanıdır; OFAC günlerce yayın yapmayabileceği için sağlıklı bir
+> aynada da günlerce eski olabilir. Sürüm çoğunlukla liste değiştiğinde, bazen de dosyalar aynıyken
+> (yeni bir OFAC yayını ya da değişiklik verisinin ilk kez eklenmesi) açılır. Listenin değişip
+> değişmediği `publish_date` ve `degisiklikler.json` içindeki `liste_farki` ile anlaşılır;
+> `sha256` OFAC dosyayı yeniden ürettiğinde içerik aynıyken de değişir. `son_kontrol_at` ise her
+> başarılı çalıştırmada (planlı olarak en geç 6 saatte bir; GitHub'ın gecikmeleri yüzünden pratikte
+> daha seyrek, bkz. [neden bu sıklık](#neden-bu-sıklık)) yenilenir; bu alan da eskiyorsa ayna
+> çalışmıyordur. Listenin tarihi `publish_date`'tir.
 
 ## Değişiklik verisi
 
@@ -115,11 +118,16 @@ değiştiği iki kaynaktan çıkarılır ve her yeni sürüme konur:
    özniteliği olmayan entity alt öğeleri değişen kayıttır. Ayna en yeni 30 yayının delta
    dosyasını değiştirmeden `ofac-delta-<id>.xml` adıyla Release'e koyar.
 2. **Önceki sürüme göre uid farkı.** Önceki sürümün `sdn.xml`/`consolidated.xml` dosyaları (önceki
-   manifestin özetine karşı denetlenerek) yeni dosyalarla karşılaştırılır. Her `sdnEntry` ad alanı
-   ve girintiden bağımsız biçimde normalize edilip SHA-256'sı alınır; uid'i yalnız yenide olan
-   eklenen, yalnız eskide olan çıkarılan, özeti farklı olan değişen sayılır. Bu fark OFAC'ın
-   deltasında kayıt başına görünmeyen içerik değişikliklerini de yakalar (ör. toplu eklenen alan
-   türleri), bu yüzden "değişen" sayısı deltalarınkinden büyük olabilir.
+   manifestin özetine karşı denetlenerek) yeni dosyalarla karşılaştırılır. Her `sdnEntry` ad alanı,
+   girinti ve kardeş alt öğelerin sırasından bağımsız biçimde normalize edilip SHA-256'sı alınır;
+   uid'i yalnız yenide olan eklenen, yalnız eskide olan çıkarılan, özeti farklı olan değişen
+   sayılır. OFAC dosyayı her yayında yeniden üretirken liste öğelerinin (ör. `idList` altındaki
+   `id`'lerin) sırasını değiştirir; sıra anlam taşımadığı için bu "değişen" sayılmaz. Bu fark
+   OFAC'ın deltasında kayıt başına görünmeyen içerik değişikliklerini de yakalar (ör. toplu eklenen
+   alan türleri), bu yüzden "değişen" sayısı deltalarınkinden büyük olabilir. Bu düzeltmeden önceki
+   on bir sürümde (`ayna-202611182027` – `ayna-202612161708`) sıra değişikliği de "değişen"
+   sayılıyordu; o sürümlerde `liste_farki` içindeki `degisen` listeleri `ofac:sdn` için yaklaşık
+   2500–3900, `ofac:non_sdn` için 91–286 yanlış kayıt içerir.
 
 `manifest.json` yalnız küçük bir işaretçi taşır (16 KiB sınırı yalnız işaretçi ve özet içindir):
 
@@ -152,10 +160,11 @@ Davranış:
 - Değişiklik verisi **isteğe bağlıdır**: geçmiş ya da bir delta alınamazsa, biçimi bozuksa ya da
   izin listesi dışındaki bir sunucuya yönlendirirse uyarı verilir ve sürüm OFAC dosyalarıyla yine
   yayımlanır (`ofac_yayinlari: null`, `son_yayin_id: null`). Ayna bunun yüzünden durmaz.
-- Delta dosyası için ek denetimler: kök `{https://www.treasury.gov/ofac/DeltaFile/1.0}sanctionsData`,
-  tek `publicationInfo` ve `entities`, `datePublished` günü geçmişteki yayının günüyle aynı,
-  entity id'leri pozitif tamsayı ve tekil, `action` yok/`add`/`remove`, iki yayın aynı dosyayı
-  vermiyor, her dosya en çok 40 MiB, toplam en çok 200 MiB.
+- Delta dosyası için ek denetimler: DTD (`<!DOCTYPE`) yok, kök
+  `{https://www.treasury.gov/ofac/DeltaFile/1.0}sanctionsData`, tek `publicationInfo` ve `entities`,
+  `datePublished` günü geçmişteki yayının günüyle aynı, entity id'leri pozitif tamsayı ve tekil,
+  `action` yok/`add`/`remove`, iki yayın aynı dosyayı vermiyor, her dosya en çok 40 MiB, toplam en
+  çok 200 MiB.
 - OFAC dosyaları aynıyken de geçmişte yeni bir yayın görünürse (ya da önceki manifestte
   değişiklik verisi yoksa) yeni sürüm açılır. Yayın verisi alınamayan bir çalıştırma, dosyalar
   aynıysa yayın verisi olan önceki sürümün yerine geçmez; nabız yayımlanır.
@@ -181,7 +190,8 @@ Her çalıştırmada betik şunları denetler; biri tutmazsa sürüm yayımlanma
 - İndirme HTTP 200 ile, sıkıştırılmadan ve `Content-Length` kadar tamamlandı; dosya en çok
   40 MiB (Legaluga'nın okuyucusunun sınırı; daha büyük dosyalı manifest okuyucuda bütünüyle
   reddedilirdi).
-- XML iyi biçimli; kök öğe `sdnList` (OFAC XSD ad alanıyla veya ad alanı olmadan).
+- XML iyi biçimli ve DTD (`<!DOCTYPE`) içermiyor (Legaluga'nın XML okuyucusuyla aynı kural); kök
+  öğe `sdnList` (OFAC XSD ad alanıyla veya ad alanı olmadan).
 - `Publish_Date` var, MM/DD/YYYY biçiminde geçerli bir tarih ve bugünden (UTC) en çok 2 gün
   ileride. İleri tarihli bir dosya kabul edilseydi sonraki bütün gerçek dosyalar "geriledi"
   sayılırdı.
@@ -225,6 +235,30 @@ aynı olmalıdır.
 - Aynı anda tek çalıştırma olur (`concurrency`).
 - Doğrulama veya indirme hatasında iş başarısız olur ve GitHub depo sahibine e-posta gönderir.
   O çalıştırmada hiçbir şey yayımlanmaz; son iyi sürüm `latest` olarak kalır.
+- Geçici hatalarda kısa beklemelerle yeniden denenenler: OFAC istekleri (ağ, 5xx, 429, JSON
+  olmayan 200 bakım sayfası), önceki sürümün, manifestinin ve XML'lerinin okunması, etiket varlık
+  denetimi, nabız yüklemesi ve `canli-tut` çağrısı. Yeni sürümün yayımlanması ve budama tek
+  denemedir; yayımlama hatasında sürüm (yarıda kalmış taslak dâhil) geri alınır ve sonraki
+  çalıştırma yeniden yayımlar.
+- **Adımı ve günlüğü olmayan, birkaç saniyede biten kırmızı çalıştırma çoğunlukla kod hatası
+  değil, GitHub hesabı sorunudur.** Nedeni çalıştırma sayfasındaki uyarıda (Annotations) yazar;
+  24 Ekim 2026'daki iki başarısız çalıştırmada bu, hesabın faturalandırma nedeniyle kilitlenmesiydi
+  ("account is locked due to a billing issue"). Hesap kilitlenince ilk zamanlanmış çalıştırmalar
+  böyle kırmızıya düşer, ardından GitHub çalıştırma oluşturmayı bırakır ve o andan sonra e-posta da
+  gelmez: ayna 24 Ekim – 10 Kasım 2026 arasında 17 gün sessizce çalışmadı. Depodaki hiçbir şey bunu
+  haber veremez. Sorun hesap ayarlarından giderildikten sonra Actions → **Yaptırım aynası** →
+  **Run workflow** ile bir kez elle çalıştırın. Aynanın canlı olduğunu denetlemek için
+  `son_kontrol_at`'e bakın (48 saatten eskiyse ayna çalışmıyordur):
+
+  ```sh
+  curl -fsSL https://github.com/hasanimer/legaluga-yaptirim-aynasi/releases/latest/download/manifest.json \
+    | python3 -c 'import json, sys; print(json.load(sys.stdin)["son_kontrol_at"])'
+  ```
+- Her yeni sürüm depoyu izleyenlere (depo sahibi dâhil) bildirim gönderir; bu hata değildir.
+  İstemiyorsanız depo sayfasında **Watch → Custom** ile **Releases** işaretini kaldırın.
+- Pull request'lerde ve `main` dalına gönderilen değişikliklerde
+  [`.github/workflows/test.yml`](.github/workflows/test.yml) birim testlerini, şema eşliğini ve iş
+  akışı güvenlik kurallarını otomatik olarak çalıştırır.
 - Yayımlandıktan sonra sürüm denetlenir (taslak değil, `--yayin-dosyalari` listesindeki bütün
   dosyalar, boyut ve SHA-256 aynı, `latest`).
   Denetim geçmezse bu çalıştırmanın oluşturduğu sürüm silinir; önceki sürüm `latest` olarak
@@ -252,7 +286,8 @@ Sıklık iki ayrı ihtiyaçtan çıkar: aynanın canlı olduğunu göstermek ve 
 - **Taban, `17 */6 * * *`: her gün 6 saatte bir** (00:17, 06:17, 12:17, 18:17). Legaluga
   `son_kontrol_at` 48 saatten eskiyse aynayı kullanmaz. Taban planlı iki kontrol arasını 6 saatle
   sınırlar; 48 saat sınırı ancak yaklaşık iki gün boyunca hiçbir çalıştırma başarılı olmazsa
-  aşılır. Taban OFAC'ın ne zaman yayımladığına dair bir varsayıma dayanmaz; pencere satırı
+  (ya da GitHub çalıştırmaları hiç başlatmazsa, bkz. yukarıdaki hesap sorunu) aşılır. Taban
+  OFAC'ın ne zaman yayımladığına dair bir varsayıma dayanmaz; pencere satırı
   değiştirilse ya da silinse de bu güvence kalır. Akşam ya da hafta sonu yapılan seyrek yayınlar
   da bu satırla yakalanır. 6 saat bir dengedir: GitHub'ın bugünkü gecikmeleriyle bile nabızlar
   arası 48 saatin çok altında kalır (gözlenen gecikmelerle yapılan benzetimde en kötü ~19 saat).
@@ -340,8 +375,11 @@ manifestteki özetine karşı denetleyip Release'e konacak adları satır satır
   aynanın bozulduğu anlamına gelmez. Son çalıştırmaların durumu Actions sekmesinde görünür.
 - `latest` sürüm elle açılmış bir sürümse ya da içinde `manifest.json` yoksa iş akışı uyarı verir,
   ilk yayın gibi davranır ve yeni bir ayna sürümünü `latest` yapar.
-- Eski sürümler silinirken etiketleri ayrıca silinir. Depoda değişmez sürümler (immutable
-  releases) açılırsa etiket silinemez; bu durumda yalnız uyarı yazılır, iş kırmızıya düşmez.
+- Eski sürümler yalnız yeni sürüm yayımlanan çalıştırmalarda budanır; etiketleri ayrıca silinir.
+  Budama başarısız olursa artan sürümler bir sonraki yeni sürümde silinir.
+- **Depoda değişmez sürümleri (immutable releases) açmayın.** Nabız, yayımlanmış son sürümdeki
+  `manifest.json`'u değiştirir; değişmez sürümlerde yayımlanmış dosya değiştirilemez, her nabız
+  kırmızıya düşer ve `son_kontrol_at` yenilenmez.
 
 ## Lisans
 
@@ -364,12 +402,12 @@ A byte-for-byte mirror of the U.S. Treasury OFAC **SDN** (`sdn.xml`) and **Non-S
   21:17 UTC (cron `17 13-17,19-21 * * 1-5`), a GitHub Actions workflow checks both files
   against OFAC's official digests and, only if they changed, downloads them from the official
   OFAC Sanctions List Service, validates them (https-only download and redirects to an
-  allow-listed host, at most 40 MiB, well-formed XML, root `sdnList`, a valid MM/DD/YYYY
-  `Publish_Date` no more than 2 days in the future, `Record_Count` equal to the number of
+  allow-listed host, at most 40 MiB, well-formed XML with no DTD/DOCTYPE, root `sdnList`, a valid
+  MM/DD/YYYY `Publish_Date` no more than 2 days in the future, `Record_Count` equal to the number of
   `sdnEntry` elements, record bounds of at least 5000 for SDN and 50 to 4999 for consolidated,
   the two files must differ, no regression against the previous release) and publishes a release
   tagged `ayna-YYYYMMDDHHMM` (UTC) marked as latest. A release that
-  fails the post-publish check is deleted. The newest 30 releases are kept.
+  fails the post-publish check is deleted. The newest 30 releases are kept (pruned on release runs).
 - The regression check can be skipped once from **Run workflow** (`gerileme_denetimini_atla`)
   after a genuine OFAC correction has been verified by hand.
 - A separate `canli-tut` job re-enables the workflow through the GitHub API on every run, so
@@ -385,8 +423,10 @@ A byte-for-byte mirror of the U.S. Treasury OFAC **SDN** (`sdn.xml`) and **Non-S
   delta XML of OFAC's 30 most recent publications from the official change feed
   (`/changes/history/{year}`, `/changes/{id}`, `DeltaFile/1.0`) as `ofac-delta-<id>.xml`, and
   `degisiklikler.json` with per-publication added/removed/changed entity ids plus a uid diff
-  against the previous release (normalized `sdnEntry` SHA-256). `manifest.json` only carries a
-  small pointer (`degisiklikler`). Failure to fetch change data never blocks the mirror.
+  against the previous release (normalized `sdnEntry` SHA-256, insensitive to sibling order;
+  the eleven releases `ayna-202611182027` to `ayna-202612161708` counted order-only changes as
+  changed). `manifest.json` only carries a
+  small pointer (`degisiklikler`). Failure to fetch or build change data never blocks the mirror.
 - Legaluga reads `releases/latest/download/manifest.json`, then fetches each file by the tag in
   the manifest (never via `latest`) and checks size and SHA-256.
 - For AI agents: [`llms.txt`](llms.txt), [`AGENTS.md`](AGENTS.md) (reading recipe, invariants and
@@ -400,7 +440,15 @@ A byte-for-byte mirror of the U.S. Treasury OFAC **SDN** (`sdn.xml`) and **Non-S
   workflow via `workflow_dispatch` from an external clock and keep the cron as a fallback.
 - Freshness: `son_kontrol_at` is refreshed on every successful run (scheduled at most 6 hours
   apart, in practice less often); Legaluga stops using the mirror when it is older than 48 hours.
-  `olusturuldu_at` / `indirildi_at` record the run in which a list last changed.
+  `olusturuldu_at` / `indirildi_at` record the run that created the release (usually a list
+  change, sometimes a new OFAC publication with identical files); `publish_date` and `liste_farki`
+  tell whether a list changed (`sha256` also changes when OFAC merely regenerates a file).
+- Operations: do not enable GitHub immutable releases (heartbeats replace `manifest.json` on the
+  latest release). A red run with no steps or logs is usually a GitHub account problem (see the
+  run's annotations), not a code failure; once the account is locked the first scheduled runs fail
+  this way and GitHub then stops creating runs and sending email, so check `son_kontrol_at` and
+  run the workflow manually once the account is fixed. Pull requests and pushes to `main` run the
+  unit, schema and workflow invariant suite via `.github/workflows/test.yml`.
 - **This is not an official OFAC source** and is not affiliated with OFAC or the U.S. Department
   of the Treasury. It may be delayed or unavailable. Verify with OFAC for any compliance decision.
 - Data: U.S. Government work, public domain in the U.S. under 17 U.S.C. § 105. Scripts and docs:

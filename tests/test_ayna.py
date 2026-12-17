@@ -183,6 +183,31 @@ class XmlDogrulamaTestleri(GeciciDizinli):
         with self.assertRaises(ayna.DogrulamaHatasi):
             ayna.dogrula_xml(yol, 1)
 
+    def test_dtd_reddedilir(self):
+        ornekler = (
+            b'<?xml version="1.0"?><!DOCTYPE sdnList><sdnList/>',
+            b'\xef\xbb\xbf<!-- aciklama --><!DOCTYPE x [<!ENTITY a "b">]><sdnList>&a;</sdnList>',
+            '<?xml version="1.0" encoding="utf-16"?><!DOCTYPE sdnList><sdnList/>'.encode("utf-16"),
+        )
+        for veri in ornekler:
+            yol = self.yaz("dtd.xml", veri)
+            with self.assertRaisesRegex(ayna.DogrulamaHatasi, "DTD"):
+                ayna.dogrula_xml(yol, 1)
+
+    def test_tekrarlayan_publish_date_ve_record_count_reddedilir(self):
+        iki_tarih = xml_uret(kayit=2).replace(
+            b"<Publish_Date>10/02/2026</Publish_Date>",
+            b"<Publish_Date>10/02/2026</Publish_Date><Publish_Date>10/03/2026</Publish_Date>",
+        )
+        with self.assertRaisesRegex(ayna.DogrulamaHatasi, "Publish_Date"):
+            ayna.dogrula_xml(self.yaz("t.xml", iki_tarih), 1)
+        iki_sayi = xml_uret(kayit=2).replace(
+            b"<Record_Count>2</Record_Count>",
+            b"<Record_Count>9</Record_Count><Record_Count>2</Record_Count>",
+        )
+        with self.assertRaisesRegex(ayna.DogrulamaHatasi, "Record_Count"):
+            ayna.dogrula_xml(self.yaz("s.xml", iki_sayi), 1)
+
     def test_asgari_kayit_esigi(self):
         yol = self.yaz("a.xml", xml_uret(kayit=49))
         with self.assertRaisesRegex(ayna.DogrulamaHatasi, "asgari"):
@@ -286,7 +311,9 @@ class ManifestTestleri(GeciciDizinli):
             lambda m: m.update(surum=True),
             lambda m: m.update(etiket="ayna-2026"),
             lambda m: m.update(olusturuldu_at="2026-10-04 15:30:12"),
+            lambda m: m.update(olusturuldu_at="2026-02-30T15:30:12Z"),
             lambda m: m.update(son_kontrol_at="dün"),
+            lambda m: m.update(son_kontrol_at="2026-13-01T15:30:12Z"),
             lambda m: m.update(son_kontrol_at="2026-10-04T15:30:11Z"),
             lambda m: m.pop("son_kontrol_at"),
             lambda m: m["dosyalar"]["ofac:sdn"].update(resmi_sha256="c" * 64),
@@ -295,10 +322,12 @@ class ManifestTestleri(GeciciDizinli):
             lambda m: m.update(dosyalar={}),
             lambda m: m["dosyalar"]["ofac:sdn"].update(sha256="XYZ"),
             lambda m: m["dosyalar"]["ofac:sdn"].update(boyut="1234"),
+            lambda m: m["dosyalar"]["ofac:sdn"].update(boyut=ayna.AZAMI_BOYUT + 1),
             lambda m: m["dosyalar"]["ofac:sdn"].update(record_count=-1),
             lambda m: m["dosyalar"]["ofac:sdn"].update(publish_date="2026-10-02"),
             lambda m: m["dosyalar"]["ofac:sdn"].update(ad="../sdn.xml"),
             lambda m: m["dosyalar"]["ofac:sdn"].update(kaynak_url="http://ornek"),
+            lambda m: m["dosyalar"]["ofac:sdn"].update(indirildi_at="2026-10-04T25:00:00Z"),
             lambda m: m["dosyalar"]["ofac:sdn"].pop("indirildi_at"),
             lambda m: m["dosyalar"]["ofac:non_sdn"].update(ad="sdn.xml"),
         ]
@@ -402,12 +431,29 @@ class AdresDenetimiTestleri(unittest.TestCase):
             "https://ornek.com/sanctionslistservice.ofac.treas.gov",
             "https://s3.us-gov-west-1.amazonaws.com.ornek.com/x",
             "https://kotus3.us-gov-west-1.amazonaws.com/x",
+            "https://.s3.us-gov-west-1.amazonaws.com/x",
+            "https://a..s3.us-gov-west-1.amazonaws.com/x",
+            "https://-kova.s3.us-gov-west-1.amazonaws.com/x",
             "https://kova.s3.us-east-1.amazonaws.com/x",
+            "https://sanctionslistservice.ofac.treas.gov/api/download/sdn.xml\r\nX-Test: 1",
+            "https://sanctionslistservice.ofac.treas.gov/api/download/sdn.xml ",
             "https://[::1]:99999/x",
             "/goreli/adres",
             "",
         ):
             self.assertFalse(ayna.resmi_adres_mi(url), url)
+
+    def test_adres_ozeti_kullanici_bilgisi_ve_sorguyu_gizler(self):
+        self.assertEqual(
+            ayna._adres_ozeti("https://kullanici:sifre@ornek.com:8443/yol?imza=gizli#parca"),
+            "https://ornek.com:8443/yol",
+        )
+        self.assertEqual(
+            ayna._adres_ozeti("https://[::1]:8443/yol?imza=gizli"),
+            "https://[::1]:8443/yol",
+        )
+        self.assertEqual(ayna._adres_ozeti("/goreli/adres?imza=gizli"), "/goreli/adres")
+        self.assertEqual(ayna._adres_ozeti("https://[::1]:99999/x"), "<çözülemeyen adres>")
 
 
 # --------------------------------------------------------------------------- yerel HTTP sunucusu
@@ -420,6 +466,9 @@ class _Isleyici(BaseHTTPRequestHandler):
         yanit = sunucu.yollar.get(self.path)
         if callable(yanit):
             yanit = yanit()
+        if yanit == "KOPAR":  # yanıt göndermeden bağlantıyı kapat
+            self.close_connection = True
+            return
         if yanit is None:
             yanit = (404, {}, b"yok")
         durum, basliklar, govde = yanit
@@ -498,6 +547,38 @@ class IndirmeTestleri(SunuculuTest):
                 self.indir("/x", os.path.join(self.dizin, "x"))
         self.assertEqual(len(self.sunucu.istekler), 4)  # ilk deneme + 3 yeniden deneme
         self.assertFalse(os.path.exists(os.path.join(self.dizin, "x")))
+
+    def test_ag_hatasi_429_ve_eksik_govde_yeniden_denenir(self):
+        govde = xml_uret(kayit=3)
+        yanitlar = [
+            "KOPAR",
+            (429, {}, b""),
+            (200, {"Content-Length": str(len(govde))}, govde[:50]),
+            (200, {}, govde),
+        ]
+        self.sunucu.yollar["/x"] = lambda: yanitlar.pop(0)
+        hedef = os.path.join(self.dizin, "x")
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(
+                self.indir("/x", hedef), (hashlib.sha256(govde).hexdigest(), len(govde))
+            )
+        self.assertEqual(self.uykular, [5, 15, 45])
+
+    def test_bos_govde_yeniden_denenir(self):
+        self.sunucu.yollar["/x"] = (200, {}, b"")
+        with self.assertRaisesRegex(ayna.IndirmeHatasi, "boş gövde"):
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.indir("/x", os.path.join(self.dizin, "x"))
+        self.assertEqual(len(self.sunucu.istekler), 4)
+
+    def test_hata_ve_yeniden_deneme_gunlugu_sorgu_dizgesini_gizler(self):
+        self.sunucu.yollar["/x?X-Amz-Signature=gizli"] = (503, {}, b"")
+        hata_gunlugu = io.StringIO()
+        with contextlib.redirect_stderr(hata_gunlugu):
+            with self.assertRaises(ayna.IndirmeHatasi) as baglam:
+                self.indir("/x?X-Amz-Signature=gizli", os.path.join(self.dizin, "x"))
+        self.assertNotIn("X-Amz-Signature", str(baglam.exception))
+        self.assertNotIn("X-Amz-Signature", hata_gunlugu.getvalue())
 
     def test_404_yeniden_denenmez(self):
         with self.assertRaisesRegex(ayna.IndirmeHatasi, "404"):
@@ -668,9 +749,60 @@ class UctanUcaTestler(SunuculuTest):
             (200, {}, json.dumps([{"fileName": "SDN.XML", "size": 5}]).encode("utf-8")),
         ):
             self.resmi_bozuk["SDN.XML"] = bozuk
+            self.uykular.clear()
             kod, _, hata = self.calistir(["--cikti", os.path.join(self.dizin, "c")])
             self.assertEqual(kod, 2, hata)
             self.assertIn("resmî özet yanıtı beklenen biçimde değil", hata)
+            # Yalnız JSON olmayan gövde (bakım sayfası olabilir) yeniden denenir; biçimi yanlış
+            # geçerli JSON hemen hatadır.
+            self.assertEqual(
+                len(self.uykular), ayna.YENIDEN_DENEME if bozuk[2].startswith(b"<") else 0, bozuk
+            )
+
+    def test_resmi_ozet_bir_kez_json_degilse_yeniden_denenir(self):
+        asil = self.sunucu.yollar["/api/PublicationPreview/SdnList"]
+        yanitlar = [(200, {}, b"<html>bakim</html>")]
+        self.sunucu.yollar["/api/PublicationPreview/SdnList"] = lambda: (
+            yanitlar.pop(0) if yanitlar else asil()
+        )
+        kod, _, hata = self.calistir(["--cikti", os.path.join(self.dizin, "c")])
+        self.assertEqual(kod, 0, hata)
+        self.assertEqual(self.uykular, [5])
+
+    def test_resmi_ozet_ag_hatasi_ve_429_yeniden_denenir(self):
+        asil = self.sunucu.yollar["/api/PublicationPreview/SdnList"]
+        yanitlar = ["KOPAR", (429, {}, b"")]
+        self.sunucu.yollar["/api/PublicationPreview/SdnList"] = lambda: (
+            yanitlar.pop(0) if yanitlar else asil()
+        )
+        kod, _, hata = self.calistir(["--cikti", os.path.join(self.dizin, "c")])
+        self.assertEqual(kod, 0, hata)
+        self.assertEqual(self.uykular[:2], [5, 15])
+
+    def test_resmi_ozet_baglanti_koparsa_3(self):
+        self.resmi_bozuk["SDN.XML"] = "KOPAR"
+        kod, _, hata = self.calistir(["--cikti", os.path.join(self.dizin, "c")])
+        self.assertEqual(kod, 3, hata)
+        self.assertEqual(len(self.uykular), ayna.YENIDEN_DENEME)
+
+    def test_resmi_ozet_boyut_sinirini_asarsa_2_ve_indirme_yapilmaz(self):
+        self.resmi_bozuk["SDN.XML"] = (
+            200,
+            {},
+            json.dumps(
+                [
+                    {
+                        "fileName": "SDN.XML",
+                        "size": ayna.AZAMI_BOYUT + 1,
+                        "hashCodes": json.dumps({"SHA-256": "a" * 64}),
+                    }
+                ]
+            ).encode("utf-8"),
+        )
+        kod, _, hata = self.calistir(["--cikti", os.path.join(self.dizin, "c")])
+        self.assertEqual(kod, 2, hata)
+        self.assertIn("sınırını aşıyor", hata)
+        self.assertFalse(any("/api/download/" in yol for yol, _ in self.sunucu.istekler))
 
     def test_resmi_ozet_alinamazsa_3(self):
         self.resmi_bozuk["SDN.XML"] = (503, {}, b"")
@@ -840,6 +972,21 @@ class UctanUcaTestler(SunuculuTest):
         self.assertEqual(kod, 2)
         self.assertTrue(re.match(r"^::error title=Yaptırım aynası doğrulama hatası::", cikti))
 
+    def test_github_actions_cok_satirli_uyari_ve_hata_tek_satir(self):
+        cikti, hata = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, {"GITHUB_ACTIONS": "true"}):
+            with contextlib.redirect_stdout(cikti), contextlib.redirect_stderr(hata):
+                ayna._uyari_bildir("birinci\r\n::error::ikinci")
+                ayna._hata_bildir(ayna.DogrulamaHatasi("satir1\r\nsatir2"))
+        satirlar = cikti.getvalue().strip().splitlines()
+        self.assertEqual(len(satirlar), 2)
+        self.assertEqual(
+            satirlar[0], "::warning title=Yaptırım aynası::birinci ::error::ikinci"
+        )
+        self.assertEqual(
+            satirlar[1], "::error title=Yaptırım aynası doğrulama hatası::satir1 satir2"
+        )
+
 
 # --------------------------------------------------------------------------- değişiklik verisi
 
@@ -952,8 +1099,28 @@ class DeltaDogrulamaTestleri(GeciciDizinli):
             (delta_uret(varliklar=[("01", "add")]), "id"),
             (delta_uret(varliklar=[("x", "add")]), "id"),
             (delta_uret(tarih="2026-10-03T00:00:00-04:00"), "gününe"),
+            (delta_uret(tarih="2026-02-30T00:00:00-05:00"), "datePublished"),
+            (delta_uret(tarih="2026-10-02T00:00:00+25:00"), "datePublished"),
             (delta_uret(tarih="dün"), "datePublished"),
             (delta_uret(tur=""), "publicationType"),
+            (
+                b'<?xml version="1.0"?><!DOCTYPE sanctionsData>' + delta_uret().split(b"\n", 1)[1],
+                "DTD",
+            ),
+            (
+                delta_uret().replace(
+                    b"</datePublished>",
+                    b"</datePublished><datePublished>2026-10-02T00:00:00-04:00</datePublished>",
+                ),
+                "datePublished",
+            ),
+            (
+                delta_uret().replace(
+                    b"</publicationType>",
+                    b"</publicationType><publicationType>Standard Action</publicationType>",
+                ),
+                "publicationType",
+            ),
             (delta_uret()[:-30], "iyi biçimli"),
             (delta_uret().replace(b"<entities>", b"<entities></entities><entities>"), "entities"),
         ]
@@ -981,11 +1148,40 @@ class ListeFarkiTestleri(GeciciDizinli):
         self.assertEqual(ozet, ayna.kayit_ozetleri(self.yaz("c.xml", girintili)))
         self.assertEqual(sorted(ozet), [1, 2, 3])  # akaList içindeki uid'ler kayıt sayılmaz
 
+    def test_kardes_sirasi_degisiklik_sayilmaz(self):
+        # OFAC dosyayı her yayında yeniden üretirken liste öğelerinin sırasını değiştirir.
+        def idli(*idler):
+            liste = "".join(
+                f"<id><uid>{no}</uid><idType>{tur}</idType><idNumber>{deger}</idNumber></id>"
+                for no, tur, deger in idler
+            )
+            return xml_uret(kayit=2).replace(
+                b"<uid>1</uid><lastName>", f"<uid>1</uid><idList>{liste}</idList><lastName>".encode()
+            )
+
+        a, b, c = (91, "Passport", "A1"), (92, "Tax ID No.", "B2"), (92, "Tax ID No.", "B3")
+        ozet = ayna.kayit_ozetleri(self.yaz("a.xml", idli(a, b)))
+        self.assertEqual(ozet, ayna.kayit_ozetleri(self.yaz("b.xml", idli(b, a))))
+        farkli = ayna.kayit_ozetleri(self.yaz("c.xml", idli(c, a)))  # içerik değişikliği
+        self.assertEqual(
+            ayna.liste_farki_hesapla(ozet, farkli), {"eklenen": [], "cikarilan": [], "degisen": [1]}
+        )
+        # Aynı kardeşin tekrarı kaybolmaz: iki kez geçen id bir kez geçenden farklıdır.
+        self.assertNotEqual(ozet, ayna.kayit_ozetleri(self.yaz("d.xml", idli(a, b, b))))
+        # Değer bir kardeşten ötekine taşınırsa kayıt değişmiştir.
+        tasinan = ayna.kayit_ozetleri(
+            self.yaz("e.xml", idli((91, "Passport", "B2"), (92, "Tax ID No.", "A1")))
+        )
+        self.assertNotEqual(ozet, tasinan)
+
     def test_bozuk_uid(self):
         for veri in (
             xml_uret(uidler=[1, 1]),
+            xml_uret(kayit=1).replace(b"<uid>1</uid>", b"<uid>0</uid>"),
+            xml_uret(kayit=1).replace(b"<uid>1</uid>", b"<uid>01</uid>"),
             xml_uret(kayit=1).replace(b"<uid>1</uid>", b"<uid>bir</uid>"),
             xml_uret(kayit=1).replace(b"<uid>1</uid>", b""),
+            b'<?xml version="1.0"?><!DOCTYPE sdnList><sdnList/>',
         ):
             with self.assertRaises(ayna.DogrulamaHatasi):
                 ayna.kayit_ozetleri(self.yaz("a.xml", veri))
@@ -1031,7 +1227,12 @@ class DegisiklikOzetiTestleri(unittest.TestCase):
         }
 
     def test_gecerli(self):
-        ayna.degisiklik_ozeti_dogrula(self.ozet(), "ayna-202610041530")
+        ayna.degisiklik_ozeti_dogrula(
+            self.ozet(),
+            "ayna-202610041530",
+            olusturuldu_at="2026-10-04T15:30:12Z",
+            beklenen_anahtarlar=["ofac:sdn", "ofac:non_sdn"],
+        )
         ozet = dict(self.ozet(), ofac_yayinlari=None)
         ayna.degisiklik_ozeti_dogrula(ozet)
 
@@ -1045,18 +1246,32 @@ class DegisiklikOzetiTestleri(unittest.TestCase):
         bozucular = [
             lambda m: m.update(surum=2),
             lambda m: m.update(fazla=1),
+            lambda m: m.update(olusturuldu_at="2026-02-30T15:30:12Z"),
             lambda m: m.update(uyarilar=[1]),
             lambda m: m["ofac_yayinlari"].update(gecmis_url="https://ornek/"),
             lambda m: m["ofac_yayinlari"].update(yayinlar=[]),
             lambda m: yayin(m).update(ad="../sdn.xml"),
             lambda m: yayin(m).update(ad="ofac-delta-1.xml"),
             lambda m: yayin(m).update(kaynak_url="https://ornek/1107"),
+            lambda m: yayin(m).update(yayin_zamani="2026-02-30T11:32:59"),
+            lambda m: yayin(m).update(delta_tarihi="2026-10-03T00:00:00-04:00"),
+            lambda m: yayin(m).update(delta_tarihi="2026-10-02T00:00:00+25:00"),
             lambda m: yayin(m).update(eklenen=[2, 1]),
             lambda m: yayin(m).update(eklenen=[0]),
+            lambda m: yayin(m).update(cikarilan=[2]),  # eklenen=[1, 2] ile kesişiyor
             lambda m: yayin(m).update(yayin_turu="<b>"),
             lambda m: m["ofac_yayinlari"]["yayinlar"].append(dict(yayin(m))),
+            lambda m: m["ofac_yayinlari"]["yayinlar"].append(
+                dict(
+                    yayin(m),
+                    yayin_id=1105,
+                    ad="ofac-delta-1105.xml",
+                    kaynak_url=ayna.DEGISIKLIK_DELTA_KOKU + "1105",
+                )
+            ),  # aynı sha256 iki yayında
             lambda m: fark(m).update(onceki_publish_date="2026-10-01"),
             lambda m: fark(m).update(onceki_sha256="b" * 64),
+            lambda m: fark(m).update(degisen=[1]),  # eklenen=[1] ile kesişiyor
             lambda m: fark(m).pop("degisen"),
         ]
         for bozucu in bozucular:
@@ -1066,6 +1281,31 @@ class DegisiklikOzetiTestleri(unittest.TestCase):
                 ayna.degisiklik_ozeti_dogrula(m)
         with self.assertRaises(ayna.DogrulamaHatasi):
             ayna.degisiklik_ozeti_dogrula(self.ozet(), "ayna-202610041531")
+        with self.assertRaises(ayna.DogrulamaHatasi):
+            ayna.degisiklik_ozeti_dogrula(self.ozet(), olusturuldu_at="2026-10-04T15:30:13Z")
+        with self.assertRaises(ayna.DogrulamaHatasi):
+            ayna.degisiklik_ozeti_dogrula(self.ozet(), beklenen_anahtarlar=["ofac:non_sdn"])
+
+    def test_notlar_ondan_fazla_yayin_aciklamasi(self):
+        base = self.ozet()
+        yayinlar = []
+        for i in range(12):
+            yid = 1120 - i
+            yayinlar.append(
+                dict(
+                    base["ofac_yayinlari"]["yayinlar"][0],
+                    yayin_id=yid,
+                    ad=f"ofac-delta-{yid}.xml",
+                    kaynak_url=ayna.DEGISIKLIK_DELTA_KOKU + str(yid),
+                    sha256=f"{i:064x}",
+                )
+            )
+        base["ofac_yayinlari"]["yayinlar"] = yayinlar
+        notlar = ayna.notlar_olustur(manifest(), base)
+        self.assertIn("Tabloda en yeni 10 yayın gösterilir; 12 yayının tamamı", notlar)
+        self.assertIn("| 1120 |", notlar)
+        self.assertIn("| 1111 |", notlar)
+        self.assertNotIn("| 1110 |", notlar)
 
 
 class DegisiklikUctanUcaTestleri(UctanUcaTestler):
@@ -1278,8 +1518,14 @@ class DegisiklikUctanUcaTestleri(UctanUcaTestler):
             publish_date="10/03/2026",
             degisen={5: "YENI AD"},
         )
-        dizin, cikti, _ = self.ikinci(onceki)
+        notlar = os.path.join(self.dizin, "notlar.md")
+        dizin, cikti, _ = self.ikinci(onceki, "--notlar", notlar)
         self.assertIn("degisti", cikti)
+        with open(notlar, encoding="utf-8") as dosya:
+            self.assertIn(
+                "- `ofac:sdn` (`ayna-202610041530` → bu sürüm): 2 eklenen, 1 çıkarılan, 1 değişen",
+                dosya.read(),
+            )
         fark = self.ozet_oku(dizin)["liste_farki"]
         self.assertEqual(
             fark["ofac:sdn"],
@@ -1338,9 +1584,12 @@ class DegisiklikUctanUcaTestleri(UctanUcaTestler):
     def test_gecmis_alinamazsa_ayna_yine_yayimlar(self):
         self.gecmis_bozuk[2026] = (503, {}, b"")
         cikti_dizini = os.path.join(self.dizin, "cikti")
+        notlar = os.path.join(self.dizin, "notlar.md")
         with mock.patch.dict(os.environ, {"GITHUB_ACTIONS": "true"}):
-            kod, cikti, hata = self.calistir(["--cikti", cikti_dizini])
+            kod, cikti, hata = self.calistir(["--cikti", cikti_dizini, "--notlar", notlar])
         self.assertEqual(kod, 0, hata)
+        with open(notlar, encoding="utf-8") as dosya:
+            self.assertIn("OFAC değişiklik akışı bu sürümde yok", dosya.read())
         self.assertIn("::warning title=Yaptırım aynası::OFAC değişiklik geçmişi alınamadı", cikti)
         m = ayna.manifest_oku(os.path.join(cikti_dizini, "manifest.json"))
         self.assertEqual(m["degisiklikler"]["son_yayin_id"], None)
@@ -1349,22 +1598,61 @@ class DegisiklikUctanUcaTestleri(UctanUcaTestler):
         self.assertTrue(ozet["uyarilar"][0].startswith("OFAC değişiklik geçmişi alınamadı"))
         self.assertEqual(self.yayin_dosyalari(cikti_dizini)[-2:], ["degisiklikler.json", "manifest.json"])
 
+    def test_degisiklik_ozeti_siniri_asarsa_ayna_yine_yayimlar(self):
+        # Değişiklik özeti 8 MiB sınırını aşsa da ayna durmaz; değişiklik verisi olmadan yayımlar.
+        cikti_dizini = os.path.join(self.dizin, "cikti")
+        with mock.patch.object(ayna, "DEGISIKLIK_OZETI_AZAMI_BAYT", 64):
+            kod, cikti, hata = self.calistir(["--cikti", cikti_dizini])
+        self.assertEqual(kod, 0, hata)
+        self.assertIn("değişiklik özeti üretilemedi", hata)
+        self.assertIn("degisti", cikti)
+        self.assertEqual(
+            sorted(os.listdir(cikti_dizini)), ["consolidated.xml", "manifest.json", "sdn.xml"]
+        )
+        self.assertNotIn("degisiklikler", ayna.manifest_oku(os.path.join(cikti_dizini, "manifest.json")))
+
+        # Dosyalar değişmediyse ve özet üretilemiyorsa önceki sürümün değişiklik verisi korunur (nabız).
+        onceki = self.ilk_surum()
+        self.gecmis[2026].insert(0, {"publicationID": 1110, "datePublished": "2026-10-04T12:00:00"})
+        self.deltalar[1110] = delta_uret("2026-10-04T00:00:00-04:00", [(4, None)])
+        self.sunucu.yollar["/changes/1110"] = (200, {}, self.deltalar[1110])
+        with mock.patch.object(
+            ayna,
+            "degisiklik_ozeti_baytlari",
+            side_effect=ayna.DogrulamaHatasi("degisiklikler.json sınırı aşıyor"),
+        ):
+            dizin, cikti, hata = self.ikinci(onceki)
+        self.assertIn("nabız", cikti)
+        self.assertIn("değişiklik özeti üretilemedi", hata)
+        self.assertEqual(os.listdir(dizin), ["manifest.json"])
+        self.assertEqual(
+            ayna.manifest_oku(os.path.join(dizin, "manifest.json"))["degisiklikler"]["son_yayin_id"],
+            1107,
+        )
+
     def test_bicimi_bozuk_gecmis_uyari(self):
         for bozuk in (
             b"<html/>",
             b"{}",
             json.dumps([{"publicationID": "1107", "datePublished": "2026-10-02T11:00:00"}]).encode(),
             json.dumps([{"publicationID": 1107, "datePublished": "dün"}]).encode(),
+            json.dumps([{"publicationID": 1107, "datePublished": "2026-02-30T11:00:00"}]).encode(),
             json.dumps([{"publicationID": 1107, "datePublished": "2026-10-02T11:00:00"}] * 2).encode(),
         ):
             self.gecmis_bozuk[2026] = (200, {}, bozuk)
-            with self.assertRaises(ayna.DogrulamaHatasi, msg=bozuk):
-                ayna.yayin_gecmisi_al(
-                    datetime(2026, 10, 4, tzinfo=timezone.utc),
-                    gecmis_koku=self.taban + "/changes/history/",
-                    uyku=self.uyku,
-                    adres_denetimi=self.yerel_adres_mi,
-                )
+            self.uykular.clear()
+            with contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(ayna.DogrulamaHatasi, msg=bozuk):
+                    ayna.yayin_gecmisi_al(
+                        datetime(2026, 10, 4, tzinfo=timezone.utc),
+                        gecmis_koku=self.taban + "/changes/history/",
+                        uyku=self.uyku,
+                        adres_denetimi=self.yerel_adres_mi,
+                    )
+            # Yalnız JSON olmayan gövde yeniden denenir.
+            self.assertEqual(
+                len(self.uykular), ayna.YENIDEN_DENEME if bozuk.startswith(b"<") else 0, bozuk
+            )
 
     def test_gecmis_yil_siniri_ve_sayi(self):
         al = lambda sayi: ayna.yayin_gecmisi_al(  # noqa: E731
@@ -1569,6 +1857,79 @@ class SemaTestleri(unittest.TestCase):
         self.assertEqual(sorted(manifest), sorted(sema["required"]))
         self.assertEqual(sorted(girdi), sorted(sema["$defs"]["dosya"]["required"]))
         self.assertIsNotNone(re.fullmatch(sema["$defs"]["etiket"]["pattern"], manifest["etiket"]))
+
+
+class IsAkisiTestleri(unittest.TestCase):
+    """GitHub Actions iş akışlarının güvenlik, zamanlama ve arayüz kurallarını denetler."""
+
+    IS_AKISI_DIZINI = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "..", ".github", "workflows"
+    )
+
+    def _dosyalar(self) -> list[tuple[str, str]]:
+        sonuc = []
+        for ad in sorted(os.listdir(self.IS_AKISI_DIZINI)):
+            if ad.endswith((".yml", ".yaml")):
+                with open(os.path.join(self.IS_AKISI_DIZINI, ad), encoding="utf-8") as dosya:
+                    sonuc.append((ad, dosya.read()))
+        return sonuc
+
+    def test_eylemler_commit_sha_ile_sabit_ve_ust_izinler_bos(self):
+        dosyalar = self._dosyalar()
+        self.assertTrue(dosyalar)
+        for ad, icerik in dosyalar:
+            self.assertRegex(icerik, r"(?m)^permissions:\s*\{\s*\}\s*$", ad)
+            kullanimlar = re.findall(r"(?m)^\s*-?\s*uses:\s*([^\s#]+)", icerik)
+            self.assertTrue(kullanimlar, ad)
+            for kullanim in kullanimlar:
+                self.assertRegex(kullanim, r"^[^@]+@[0-9a-f]{40}$", f"{ad}: {kullanim}")
+
+    def test_cron_saatleri_cakismaz(self):
+        with open(os.path.join(self.IS_AKISI_DIZINI, "ayna.yml"), encoding="utf-8") as dosya:
+            icerik = dosya.read()
+        satirlar = re.findall(r'(?m)^\s*-\s*cron:\s*"([^"]+)"\s*$', icerik)
+        self.assertEqual(len(satirlar), 2)
+
+        def saatler(alan: str) -> set[int]:
+            sonuc: set[int] = set()
+            for parca in alan.split(","):
+                if parca.startswith("*/"):
+                    sonuc.update(range(0, 24, int(parca[2:])))
+                elif "-" in parca:
+                    bas, son = map(int, parca.split("-", 1))
+                    sonuc.update(range(bas, son + 1))
+                else:
+                    sonuc.add(int(parca))
+            return sonuc
+
+        dakikalar = []
+        saat_kumeleri = []
+        for cron in satirlar:
+            dakika, saat, *_ = cron.split()
+            dakikalar.append(dakika)
+            saat_kumeleri.append(saatler(saat))
+        self.assertEqual(len(set(dakikalar)), 1)
+        self.assertEqual(saat_kumeleri[0] & saat_kumeleri[1], set())
+
+    def test_ayna_adimi_ve_testler_jetonu_gormez_ve_bayraklar_gecerli(self):
+        with open(os.path.join(self.IS_AKISI_DIZINI, "ayna.yml"), encoding="utf-8") as dosya:
+            icerik = dosya.read()
+        adimlar = re.split(r"(?m)^      - name: ", icerik)[1:]
+        adim_eslemesi = {parca.splitlines()[0].strip(): parca for parca in adimlar}
+        for adim_adi in ("Birim testleri", "Listeleri indir ve doğrula"):
+            self.assertIn(adim_adi, adim_eslemesi)
+            self.assertNotIn("GH_TOKEN", adim_eslemesi[adim_adi])
+            self.assertNotIn("github.token", adim_eslemesi[adim_adi])
+        ayr = ayna._ayristirici()
+        tanimli_bayraklar = {
+            secenek for eylem in ayr._actions for secenek in eylem.option_strings
+        }
+        # İş akışının ayna.py'ye geçirdiği bütün bayraklar komut satırı ayrıştırıcısında olmalı.
+        for adim_adi in ("Listeleri indir ve doğrula", "Sürümü yayımla"):
+            for bayrak in re.findall(r"--[a-z0-9-]+", adim_eslemesi[adim_adi]):
+                if adim_adi == "Sürümü yayımla" and bayrak in ("--latest", "--title", "--notes-file"):
+                    continue
+                self.assertIn(bayrak, tanimli_bayraklar, f"{adim_adi}: {bayrak}")
 
 
 if __name__ == "__main__":

@@ -15,7 +15,7 @@
       "$ref": "#/$defs/etiket"
     },
     "olusturuldu_at": {
-      "description": "When this release (its data files) was published. Changes only when the lists change; not a freshness signal.",
+      "description": "When this release (its data files) was published — usually a list change, sometimes a new OFAC publication or regenerated file; not a freshness signal.",
       "$ref": "#/$defs/zaman"
     },
     "son_kontrol_at": {
