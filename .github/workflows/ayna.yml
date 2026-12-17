@@ -57,6 +57,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           DEGISIKLIK_VERISI: ${{ vars.DEGISIKLIK_VERISI }}
+          AB_AYNASI: ${{ vars.AB_AYNASI }}
         run: |
           mkdir -p onceki
           # GitHub'ın geçici bir hatası çalıştırmayı kırmızıya düşürmesin: okuma üç kez denenir.
@@ -113,6 +114,23 @@ jobs:
                   echo "::warning::Önceki sürümün XML dosyaları indirilemedi; liste farkı üretilmeyecek."
                 fi
               fi
+              # AB FSF aynası açıksa ve önceki sürümde eu-fsf.xml varsa indir: FSF bakımda
+              # olduğunda yeni OFAC sürümüne doğrulanmış AB kopyası taşınabilsin.
+              if [[ "$AB_AYNASI" != "kapali" ]] && jq -e 'any(.assets[]; .name == "eu-fsf.xml")' son.json > /dev/null; then
+                ab_ok=false
+                for deneme in 1 2; do
+                  if gh release download "$etiket" --pattern eu-fsf.xml \
+                    --dir onceki --clobber 2> onceki-ab-hata.txt; then
+                    ab_ok=true
+                    break
+                  fi
+                  cat onceki-ab-hata.txt >&2
+                  (( deneme == 2 )) || sleep 10
+                done
+                if [[ "$ab_ok" != true ]]; then
+                  echo "::warning::Önceki sürümün eu-fsf.xml dosyası indirilemedi."
+                fi
+              fi
             fi
           elif [[ "$durum" == yok ]]; then
             echo "Önceki sürüm yok; ilk yayın yapılacak."
@@ -128,6 +146,8 @@ jobs:
           # Depo değişkeni DEGISIKLIK_VERISI=kapali değişiklik verisini kapatır (geri dönüş yolu,
           # README "Değişiklik verisi"); tanımsızsa açıktır.
           DEGISIKLIK_VERISI: ${{ vars.DEGISIKLIK_VERISI }}
+          # Depo değişkeni AB_AYNASI=kapali AB FSF aynalamasını kapatır; tanımsızsa açıktır.
+          AB_AYNASI: ${{ vars.AB_AYNASI }}
         run: |
           arg=(--cikti cikti --notlar notlar.md)
           if [[ -f onceki/manifest.json ]]; then
@@ -135,6 +155,9 @@ jobs:
           fi
           if [[ "$DEGISIKLIK_VERISI" == "kapali" ]]; then
             arg+=(--degisiklikler-kapali)
+          fi
+          if [[ "$AB_AYNASI" == "kapali" ]]; then
+            arg+=(--ab-kapali)
           fi
           if [[ "$GERILEME_DENETIMINI_ATLA" == "true" ]]; then
             arg+=(--gerileme-denetimini-atla)

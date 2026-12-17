@@ -32,9 +32,11 @@ from __future__ import annotations
 import argparse
 import hashlib
 import http.client
+import io
 import json
 import os
 import re
+import shutil
 import sys
 import time
 import urllib.error
@@ -129,7 +131,32 @@ MANIFEST_ANAHTARLARI = ("surum", "etiket", "olusturuldu_at", "son_kontrol_at", "
 # İsteğe bağlı üst düzey alanlar. Eski manifestlerde yoktur; yeni alan eklemek surum'u
 # değiştirmez (Legaluga'nın okuyucusu bilinmeyen alanları yok sayar). Bu betiğin eski sürümü
 # bu alanı taşıyan manifesti reddeder; geri dönüş yolu README'de ("Değişiklik verisi").
-MANIFEST_ISTEGE_BAGLI = ("degisiklikler",)
+MANIFEST_ISTEGE_BAGLI = ("degisiklikler", "ab")
+
+# --------------------------------------------------------------------------- AB FSF (isteğe bağlı)
+# Avrupa Birliği Konsolide Mali Yaptırımlar Listesi (EU Financial Sanctions Files, XML v1.1).
+# İsteğe bağlıdır (--ab-kapali / AB_AYNASI=kapali ile kapanır): FSF sunucusu bakımda ya da
+# erişilemez olduğunda uyarı verilir, OFAC aynası etkilenmez; önceki sürümde doğrulanmış
+# eu-fsf.xml varsa yeni OFAC sürümüne son_kontrol_at değiştirilmeden taşınır.
+AB_RSS_URL = "https://webgate.ec.europa.eu/fsd/fsf/public/rss"
+AB_XML_YOLU = "/fsd/fsf/public/files/xmlFullSanctionsList_1_1/content"
+AB_SUNUCU = "webgate.ec.europa.eu"
+AB_DOSYA_ADI = "eu-fsf.xml"
+AB_RSS_BASLIK = "XML (Based on XSD) - v1.1"
+AB_RSS_AZAMI_BAYT = 1024 * 1024
+AB_ASGARI_KAYIT = 1000
+AB_RSS_PUB_DATE_RE = re.compile(r"[\x20-\x7e]{1,64}")
+AB_ANAHTARLARI = (
+    "ad",
+    "kaynak_url",
+    "indirildi_at",
+    "son_kontrol_at",
+    "sha256",
+    "boyut",
+    "generation_date",
+    "rss_pub_date",
+    "record_count",
+)
 
 # --------------------------------------------------------------------------- değişiklik verisi
 # OFAC'ın resmî değişiklik akışı. Geçmiş: yıl başına JSON dizi [{publicationID, datePublished}].
@@ -276,6 +303,24 @@ def _delta_tarihi_gecerli_mi(metin: object) -> bool:
     return True
 
 
+def _iso_tarih_saat_coz(metin: str) -> datetime:
+    """DELTA_TARIHI_RE biçimindeki tarih-saati UTC datetime'a çevirir; geçersizse DogrulamaHatasi."""
+    if not _delta_tarihi_gecerli_mi(metin):
+        raise DogrulamaHatasi(f"tarih-saat geçersiz: {metin!r}")
+    temel = datetime.strptime(metin[:19], "%Y-%m-%dT%H:%M:%S")
+    kalan = metin[19:]
+    if kalan.startswith("."):
+        i = 1
+        while i < len(kalan) and "0" <= kalan[i] <= "9":
+            i += 1
+        kalan = kalan[i:]
+    if not kalan or kalan == "Z":
+        return temel.replace(tzinfo=timezone.utc)
+    isaret = 1 if kalan[0] == "+" else -1
+    fark = timedelta(hours=int(kalan[1:3]), minutes=int(kalan[4:6]))
+    return temel.replace(tzinfo=timezone(isaret * fark)).astimezone(timezone.utc)
+
+
 def _dtd_denetle(kaynak, on_ek: str = "XML") -> None:
     """XML önsözünde DTD (DOCTYPE) olmadığını Expat ile denetler ve akışı başa sarar."""
     ayristirici = expat.ParserCreate()
@@ -346,6 +391,23 @@ def resmi_adres_mi(url: str) -> bool:
             if on_ek and all(ALT_ETIKET_RE.fullmatch(etiket) for etiket in on_ek.split(".")):
                 return True
     return False
+
+
+def ab_adres_mi(url: str) -> bool:
+    """AB FSF için yalnız https://webgate.ec.europa.eu üzerinde resmî RSS veya XML 1.1 yolu."""
+    if not isinstance(url, str) or not url or any(ord(c) <= 0x20 or ord(c) == 0x7F for c in url):
+        return False
+    try:
+        parca = urllib.parse.urlsplit(url)
+        port = parca.port
+    except ValueError:
+        return False
+    if parca.scheme != "https" or parca.username is not None or parca.password is not None:
+        return False
+    if port not in (None, 443):
+        return False
+    sunucu = (parca.hostname or "").lower()
+    return sunucu == AB_SUNUCU and parca.path in ("/fsd/fsf/public/rss", AB_XML_YOLU)
 
 
 def _adres_ozeti(url: str) -> str:
@@ -509,7 +571,7 @@ def _tekrarla(is_, aciklama: str, *, yeniden_deneme: int, beklemeler: tuple, uyk
         except _JsonDegil as hata:
             son_hata = hata
             continue
-        except (urllib.error.URLError, http.client.HTTPException, OSError) as hata:
+        except (_GeciciHata, urllib.error.URLError, http.client.HTTPException, OSError) as hata:
             son_hata = f"{type(hata).__name__}: {hata}"
             continue
     if isinstance(son_hata, _JsonDegil):
@@ -740,6 +802,198 @@ def onceki_ile_karsilastir(dosyalar: dict, onceki: dict) -> None:
                 )
     if sorunlar:
         raise DogrulamaHatasi("; ".join(sorunlar))
+
+
+# --------------------------------------------------------------------------- AB FSF (isteğe bağlı)
+
+
+def _ab_rss_bir_kez(url: str, zaman_asimi: float, adres_denetimi) -> bytes:
+    if not adres_denetimi(url):
+        raise DogrulamaHatasi(f"izin verilmeyen AB RSS adresi: {_adres_ozeti(url)}")
+    acici = urllib.request.build_opener(_DenetimliYonlendirme(adres_denetimi))
+    istek = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": USER_AGENT,
+            "Accept": "application/rss+xml, application/xml, text/xml;q=0.9, */*;q=0.1",
+            "Accept-Encoding": "identity",
+        },
+    )
+    with acici.open(istek, timeout=zaman_asimi) as yanit:
+        if not adres_denetimi(yanit.geturl()):
+            raise DogrulamaHatasi(
+                f"izin verilmeyen son AB RSS adresi: {_adres_ozeti(yanit.geturl())}"
+            )
+        if yanit.getcode() != 200:
+            raise IndirmeHatasi(f"AB RSS: beklenmeyen HTTP durumu {yanit.getcode()}")
+        veri = yanit.read(AB_RSS_AZAMI_BAYT + 1)
+    if len(veri) > AB_RSS_AZAMI_BAYT:
+        raise DogrulamaHatasi(f"AB RSS yanıtı {AB_RSS_AZAMI_BAYT} bayt sınırını aşıyor")
+    if not veri:
+        raise _GeciciHata("AB RSS boş gövde")
+    return veri
+
+
+def ab_rss_coz(veri: bytes, *, adres_denetimi=ab_adres_mi) -> dict:
+    """AB FSF RSS akışından XML v1.1 indirme adresini, pubDate ve (varsa) boyutu çıkarır."""
+    _dtd_denetle(io.BytesIO(veri), "AB RSS")
+    try:
+        kok = ET.fromstring(veri)
+    except ET.ParseError as hata:
+        raise DogrulamaHatasi(f"AB RSS iyi biçimli XML değil: {hata}") from hata
+    if _yerel_ad(kok.tag) != "rss":
+        raise DogrulamaHatasi(f"AB RSS kök öğesi rss değil: {_yerel_ad(kok.tag)!r}")
+    for oge in kok.iter():
+        if _yerel_ad(oge.tag) != "item":
+            continue
+        baslik = None
+        baglanti = None
+        pub_date = None
+        enclosure_url = None
+        enclosure_boyut = None
+        for cocuk in oge:
+            ad = _yerel_ad(cocuk.tag)
+            if ad == "title":
+                baslik = (cocuk.text or "").strip()
+            elif ad == "link":
+                baglanti = (cocuk.text or "").strip()
+            elif ad == "pubDate":
+                pub_date = (cocuk.text or "").strip()
+            elif ad == "enclosure":
+                enclosure_url = (cocuk.get("url") or "").strip()
+                uzunluk = (cocuk.get("length") or "").strip()
+                if RAKAM_RE.fullmatch(uzunluk) and not uzunluk.startswith("0"):
+                    enclosure_boyut = int(uzunluk)
+        if baslik != AB_RSS_BASLIK:
+            continue
+        url = enclosure_url or baglanti or ""
+        if not url or not adres_denetimi(url):
+            raise DogrulamaHatasi(f"AB RSS indirme adresi izin listesinde değil: {_adres_ozeti(url)}")
+        if urllib.parse.urlsplit(url).path != AB_XML_YOLU:
+            raise DogrulamaHatasi(
+                f"AB RSS indirme yolu beklenen XML 1.1 yolu değil: {_adres_ozeti(url)}"
+            )
+        if pub_date:
+            if not AB_RSS_PUB_DATE_RE.fullmatch(pub_date):
+                raise DogrulamaHatasi(f"AB RSS pubDate geçersiz: {pub_date!r}")
+        else:
+            pub_date = None
+        return {"url": url, "pub_date": pub_date, "boyut": enclosure_boyut}
+    raise DogrulamaHatasi(f"AB RSS içinde {AB_RSS_BASLIK!r} öğesi bulunamadı")
+
+
+def ab_rss_al(
+    *,
+    rss_url: str = AB_RSS_URL,
+    yeniden_deneme: int = YENIDEN_DENEME,
+    beklemeler: tuple = BEKLEMELER_S,
+    zaman_asimi: float = 60,
+    uyku=time.sleep,
+    adres_denetimi=ab_adres_mi,
+) -> dict:
+    """AB FSF RSS akışını indirip çözümler."""
+    veri = _tekrarla(
+        lambda: _ab_rss_bir_kez(rss_url, zaman_asimi, adres_denetimi),
+        "AB FSF RSS",
+        yeniden_deneme=yeniden_deneme,
+        beklemeler=beklemeler,
+        uyku=uyku,
+    )
+    return ab_rss_coz(veri, adres_denetimi=adres_denetimi)
+
+
+def ab_xml_dogrula(
+    yol: str,
+    asgari_kayit: int = AB_ASGARI_KAYIT,
+    simdi: datetime | None = None,
+) -> dict:
+    """AB FSF XML v1.1 dosyasını akışla okuyup doğrular.
+
+    Denetimler: DTD yok; iyi biçimli XML; kök öğenin yerel adı export; geçerli generationDate
+    ve (simdi verildiyse) bugünden (UTC) en çok GELECEK_PAYI_GUN gün ileride; her sanctionEntity
+    öğesinin tekil euReferenceNumber veya logicalId kimliği var; kayıt sayısı asgari eşiğin üstünde.
+    """
+    derinlik = 0
+    kok = None
+    generation_date = ""
+    giris_sayisi = 0
+    gorulen: set[str] = set()
+    try:
+        kaynak = open(yol, "rb")
+    except OSError as hata:
+        raise DogrulamaHatasi(f"AB dosyası açılamadı: {hata}") from hata
+    try:
+        _dtd_denetle(kaynak, "AB XML")
+        for olay, oge in ET.iterparse(kaynak, events=("start", "end")):
+            if olay == "start":
+                derinlik += 1
+                if derinlik == 1:
+                    kok = oge
+                    if _yerel_ad(oge.tag) != "export":
+                        raise DogrulamaHatasi(
+                            f"AB kök öğesi export değil: {_yerel_ad(oge.tag)!r}"
+                        )
+                    generation_date = (oge.get("generationDate") or "").strip()
+                continue
+            if derinlik == 2:
+                if _yerel_ad(oge.tag) == "sanctionEntity":
+                    kimlik = (
+                        oge.get("euReferenceNumber") or oge.get("logicalId") or ""
+                    ).strip()
+                    if not kimlik:
+                        raise DogrulamaHatasi(
+                            "AB sanctionEntity kimliği (euReferenceNumber/logicalId) eksik"
+                        )
+                    if kimlik in gorulen:
+                        raise DogrulamaHatasi(f"AB sanctionEntity kimliği tekrar ediyor: {kimlik}")
+                    gorulen.add(kimlik)
+                    giris_sayisi += 1
+                kok.clear()
+            derinlik -= 1
+    except ET.ParseError as hata:
+        raise DogrulamaHatasi(f"AB XML iyi biçimli değil: {hata}") from hata
+    finally:
+        kaynak.close()
+
+    if kok is None:
+        raise DogrulamaHatasi("AB XML kök öğesi yok")
+    if (
+        not generation_date
+        or len(generation_date) > 40
+        or not _delta_tarihi_gecerli_mi(generation_date)
+    ):
+        raise DogrulamaHatasi(f"AB generationDate yok veya geçersiz: {generation_date!r}")
+    yayin_ani = _iso_tarih_saat_coz(generation_date)
+    if simdi is not None:
+        en_gec = simdi.astimezone(timezone.utc).date() + timedelta(days=GELECEK_PAYI_GUN)
+        if yayin_ani.date() > en_gec:
+            raise DogrulamaHatasi(
+                f"AB generationDate ileri tarihli: {generation_date} "
+                f"(en geç {en_gec:%Y-%m-%d} kabul edilir)"
+            )
+    if giris_sayisi < asgari_kayit:
+        raise DogrulamaHatasi(
+            f"AB kayıt sayısı ({giris_sayisi}) asgari eşiğin ({asgari_kayit}) altında"
+        )
+    return {"generation_date": generation_date, "record_count": giris_sayisi}
+
+
+def ab_onceki_ile_karsilastir(yeni: dict, eski: dict) -> None:
+    """Önceki AB kaydına göre gerilemeyi reddeder."""
+    yeni_an = _iso_tarih_saat_coz(yeni["generation_date"])
+    eski_an = _iso_tarih_saat_coz(eski["generation_date"])
+    if yeni_an < eski_an:
+        raise DogrulamaHatasi(
+            f"ab: generation_date geriledi ({eski['generation_date']} -> {yeni['generation_date']})"
+        )
+    if yeni_an == eski_an:
+        eski_sayi = eski["record_count"]
+        yeni_sayi = yeni["record_count"]
+        if (eski_sayi - yeni_sayi) * 100 > eski_sayi * DUSUS_ESIGI_YUZDE:
+            raise DogrulamaHatasi(
+                f"ab: generation_date aynıyken ({yeni['generation_date']}) kayıt sayısı "
+                f"%{DUSUS_ESIGI_YUZDE}'dan fazla düştü ({eski_sayi} -> {yeni_sayi})"
+            )
 
 
 # --------------------------------------------------------------------------- değişiklik verisi
@@ -1350,6 +1604,39 @@ def manifest_dogrula(manifest: object, beklenen_anahtarlar=None) -> None:
                 raise hata("degisiklikler: son_yayin_id yokken yayin_sayisi 0 değil")
         elif not _tamsayi_mi(son) or not 0 < son < 10**10 or sayi == 0:
             raise hata(f"degisiklikler.son_yayin_id {son!r}")
+        adlar.add(isaretci["ad"])
+    if "ab" in manifest:
+        ab = manifest["ab"]
+        if not isinstance(ab, dict) or sorted(ab) != sorted(AB_ANAHTARLARI):
+            raise hata("ab alanları hatalı")
+        if ab["ad"] != AB_DOSYA_ADI or ab["ad"] in adlar:
+            raise hata(f"ab.ad {ab['ad']!r}")
+        adlar.add(ab["ad"])
+        if ab["kaynak_url"] != AB_RSS_URL:
+            raise hata(f"ab.kaynak_url {ab['kaynak_url']!r}")
+        if not _iso_gecerli_mi(ab["indirildi_at"]):
+            raise hata(f"ab.indirildi_at {ab['indirildi_at']!r}")
+        if not _iso_gecerli_mi(ab["son_kontrol_at"]):
+            raise hata(f"ab.son_kontrol_at {ab['son_kontrol_at']!r}")
+        if ab["son_kontrol_at"] < ab["indirildi_at"]:
+            raise hata("ab.son_kontrol_at ab.indirildi_at'tan önce")
+        if not isinstance(ab["sha256"], str) or not SHA256_RE.fullmatch(ab["sha256"]):
+            raise hata("ab.sha256")
+        if not _tamsayi_mi(ab["boyut"]) or not (0 < ab["boyut"] <= AZAMI_BOYUT):
+            raise hata(f"ab.boyut {ab['boyut']!r}")
+        if (
+            not isinstance(ab["generation_date"], str)
+            or len(ab["generation_date"]) > 40
+            or not _delta_tarihi_gecerli_mi(ab["generation_date"])
+        ):
+            raise hata(f"ab.generation_date {ab['generation_date']!r}")
+        rss_pub = ab["rss_pub_date"]
+        if rss_pub is not None and (
+            not isinstance(rss_pub, str) or not AB_RSS_PUB_DATE_RE.fullmatch(rss_pub)
+        ):
+            raise hata(f"ab.rss_pub_date {rss_pub!r}")
+        if not _tamsayi_mi(ab["record_count"]) or ab["record_count"] <= 0:
+            raise hata(f"ab.record_count {ab['record_count']!r}")
 
 
 def manifest_baytlari(manifest: dict) -> bytes:
@@ -1389,6 +1676,15 @@ def degisti_mi(yeni: dict, onceki) -> bool:
     if yeni_son is not None:
         eski_isaretci = onceki.get("degisiklikler")
         if eski_isaretci is None or eski_isaretci.get("son_yayin_id") != yeni_son:
+            return True
+    yeni_ab = yeni.get("ab")
+    if yeni_ab is not None:
+        eski_ab = onceki.get("ab")
+        if (
+            eski_ab is None
+            or eski_ab.get("sha256") != yeni_ab.get("sha256")
+            or eski_ab.get("ad") != yeni_ab.get("ad")
+        ):
             return True
     eski_dosyalar = onceki.get("dosyalar") or {}
     yeni_dosyalar = yeni.get("dosyalar") or {}
@@ -1458,6 +1754,23 @@ def notlar_olustur(manifest: dict, degisiklik_ozeti: dict | None = None) -> str:
         satirlar.append(
             f"- `{girdi['ad']}` kaynağı: {girdi['kaynak_url']} (indirildi {girdi['indirildi_at']})"
         )
+    ab = manifest.get("ab")
+    if ab is not None:
+        satirlar += [
+            "",
+            "### Avrupa Birliği (EU FSF)",
+            "",
+            "| Liste | Dosya | generationDate | Kayıt | Boyut (bayt) | SHA-256 |",
+            "|---|---|---|---|---|---|",
+            f"| `ab` | `{ab['ad']}` | {ab['generation_date']} | {ab['record_count']} "
+            f"| {ab['boyut']} | `{ab['sha256']}` |",
+            "",
+            f"- `{ab['ad']}` kaynağı: {ab['kaynak_url']} (indirildi {ab['indirildi_at']}, "
+            f"son kontrol {ab['son_kontrol_at']})",
+            "- AB verisi © European Union (Avrupa Komisyonu Yeniden Kullanım Kararı 2011/833/EU "
+            "uyarınca kaynak gösterilerek yayımlanır; hukuken bağlayıcı metin yalnız AB Resmî "
+            "Gazetesi'dir).",
+        ]
     if degisiklik_ozeti is not None:
         satirlar += _degisiklik_notlari(degisiklik_ozeti)
     satirlar += [
@@ -1481,6 +1794,12 @@ def ozet_satiri(manifest: dict, degisti: bool) -> str:
             f"{anahtar} {girdi['ad']} publish_date={girdi['publish_date']} "
             f"record_count={girdi['record_count']} boyut={girdi['boyut']} sha256={girdi['sha256']}"
         )
+    ab = manifest.get("ab")
+    if ab is not None:
+        parcalar.append(
+            f"ab {ab['ad']} generation_date={ab['generation_date']} "
+            f"record_count={ab['record_count']} boyut={ab['boyut']} sha256={ab['sha256']}"
+        )
     isaretci = manifest.get("degisiklikler")
     if isaretci is not None:
         parcalar.append(
@@ -1493,12 +1812,16 @@ def ozet_satiri(manifest: dict, degisti: bool) -> str:
 def yayin_dosyalari(dizin: str) -> list:
     """Release'e konacak dosya adları; her dosya manifestteki özetine karşı denetlenir.
 
-    Sıra: veri dosyaları, (varsa) degisiklikler.json ve delta dosyaları, en son manifest.json.
+    Sıra: veri dosyaları, (varsa) eu-fsf.xml, degisiklikler.json ve delta dosyaları, en son
+    manifest.json.
     """
     manifest = manifest_oku(os.path.join(dizin, "manifest.json"))
     beklenen: list[tuple[str, str, int]] = [
         (girdi["ad"], girdi["sha256"], girdi["boyut"]) for girdi in manifest["dosyalar"].values()
     ]
+    ab = manifest.get("ab")
+    if ab is not None:
+        beklenen.append((ab["ad"], ab["sha256"], ab["boyut"]))
     isaretci = manifest.get("degisiklikler")
     if isaretci is not None:
         yol = os.path.join(dizin, isaretci["ad"])
@@ -1585,6 +1908,11 @@ def _ayristirici() -> argparse.ArgumentParser:
         "manifest bu özellikten önceki biçimde kalır",
     )
     ayr.add_argument(
+        "--ab-kapali",
+        action="store_true",
+        help="AB FSF (eu-fsf.xml) denetim ve aynalamasını kapatır; OFAC aynası etkilenmez",
+    )
+    ayr.add_argument(
         "--yayin-dosyalari",
         metavar="DIZIN",
         help="indirme yapmadan DIZIN'deki manifesti ve dosyaları denetler, Release'e konacak "
@@ -1625,8 +1953,12 @@ def main(
     adres_denetimi=resmi_adres_mi,
     gecmis_koku: str = DEGISIKLIK_GECMIS_KOKU,
     delta_koku: str = DEGISIKLIK_DELTA_KOKU,
+    ab_rss_url: str = AB_RSS_URL,
+    ab_adres_denetimi=ab_adres_mi,
+    ab_asgari_kayit: int = AB_ASGARI_KAYIT,
 ) -> int:
-    # gecmis_koku ve delta_koku yalnızca testler içindir; çıktıya her zaman resmî adresler yazılır.
+    # gecmis_koku, delta_koku ve ab_rss_url yalnızca testler içindir; çıktıya her zaman resmî
+    # adresler yazılır.
     saat = saat or (lambda: datetime.now(timezone.utc))
     ayr = _ayristirici()
     args = ayr.parse_args(argv)
@@ -1655,6 +1987,7 @@ def main(
 
     gecici_dosyalar = []
     degisiklikler_acik = not args.degisiklikler_kapali
+    ab_acik = not args.ab_kapali
     try:
         onceki = manifest_oku(args.onceki) if args.onceki else None
         os.makedirs(args.cikti, exist_ok=True)
@@ -1674,6 +2007,76 @@ def main(
                 # Değişiklik verisi isteğe bağlıdır: akış alınamazsa ayna yine çalışır.
                 gecmis_hatasi = _kisa(f"OFAC değişiklik geçmişi alınamadı: {hata}")
                 _uyari_bildir(gecmis_hatasi)
+
+        eski_ab = (onceki or {}).get("ab")
+        ab_ayni = True
+        ab_kontrol_at: str | None = None
+        ab_yeni_rss_pub: str | None = None
+        ab_girdi: dict | None = None
+        ab_gecici: str | None = None
+        if ab_acik:
+            try:
+                ab_rss = ab_rss_al(
+                    rss_url=ab_rss_url, uyku=uyku, adres_denetimi=ab_adres_denetimi
+                )
+                ab_kontrol_at = _iso(saat())
+                rss_ayni = (
+                    eski_ab is not None
+                    and ab_rss["pub_date"] is not None
+                    and eski_ab["rss_pub_date"] == ab_rss["pub_date"]
+                    and (ab_rss["boyut"] is None or ab_rss["boyut"] == eski_ab["boyut"])
+                )
+                if not rss_ayni:
+                    ab_part = os.path.join(args.cikti, f".{AB_DOSYA_ADI}.part")
+                    gecici_dosyalar.append(ab_part)
+                    ab_sha, ab_boyut = indir(
+                        ab_rss["url"], ab_part, uyku=uyku, adres_denetimi=ab_adres_denetimi
+                    )
+                    ab_simdi = saat()
+                    ab_bilgi = ab_xml_dogrula(ab_part, ab_asgari_kayit, simdi=ab_simdi)
+                    ab_aday = {
+                        "ad": AB_DOSYA_ADI,
+                        "kaynak_url": AB_RSS_URL,
+                        "indirildi_at": _iso(ab_simdi),
+                        "son_kontrol_at": _iso(ab_simdi),
+                        "sha256": ab_sha,
+                        "boyut": ab_boyut,
+                        "generation_date": ab_bilgi["generation_date"],
+                        "rss_pub_date": ab_rss["pub_date"],
+                        "record_count": ab_bilgi["record_count"],
+                    }
+                    if eski_ab is not None and not args.gerileme_denetimini_atla:
+                        ab_onceki_ile_karsilastir(ab_aday, eski_ab)
+                    if (
+                        eski_ab is not None
+                        and ab_sha == eski_ab["sha256"]
+                        and ab_boyut == eski_ab["boyut"]
+                    ):
+                        _sil(ab_part)
+                        ab_kontrol_at = _iso(ab_simdi)
+                        ab_yeni_rss_pub = ab_rss["pub_date"]
+                    else:
+                        ab_girdi = ab_aday
+                        ab_gecici = ab_part
+                        ab_kontrol_at = _iso(ab_simdi)
+                        ab_ayni = False
+                        print(
+                            f"ayna: ab {AB_DOSYA_ADI} indirildi ve doğrulandı "
+                            f"({ab_boyut} bayt, {ab_bilgi['record_count']} kayıt, "
+                            f"{ab_bilgi['generation_date']})",
+                            file=sys.stderr,
+                        )
+            except AynaHatasi as hata:
+                # AB FSF isteğe bağlıdır: bakım veya erişim hatası OFAC aynasını durdurmaz.
+                _uyari_bildir(_kisa(f"AB FSF alınamadı: {hata}"))
+                if ab_gecici:
+                    _sil(ab_gecici)
+                    ab_gecici = None
+                ab_girdi = None
+                ab_kontrol_at = None
+                ab_yeni_rss_pub = None
+                ab_ayni = True
+
         dosyalar_ayni = (
             onceki is not None
             and sorted(onceki["dosyalar"]) == sorted(anahtarlar)
@@ -1690,8 +2093,14 @@ def main(
         yeni_yayin = gecmis is not None and (
             (onceki or {}).get("degisiklikler") or {}
         ).get("son_yayin_id") != gecmis[0]["yayin_id"]
-        if dosyalar_ayni and not yeni_yayin:
-            return _nabiz_yaz(args.cikti, onceki, saat())
+        if dosyalar_ayni and not yeni_yayin and ab_ayni:
+            return _nabiz_yaz(
+                args.cikti,
+                onceki,
+                saat(),
+                ab_kontrol_at=ab_kontrol_at,
+                ab_rss_pub_date=ab_yeni_rss_pub,
+            )
         dosyalar = {}
         yeni_yollar = {}
         for liste in listeler:
@@ -1810,6 +2219,38 @@ def main(
                     "son_yayin_id": yayinlar[0]["yayin_id"] if yayinlar else None,
                     "yayin_sayisi": len(yayinlar or []),
                 }
+
+        if ab_acik:
+            if ab_girdi is not None and ab_gecici is not None:
+                manifest["ab"] = ab_girdi
+            elif eski_ab is not None and args.onceki_dizin:
+                # AB değişmedi ya da bu çalıştırmada FSF bakımda: önceki sürümün doğrulanmış
+                # eu-fsf.xml dosyasını taşı ki yeni OFAC sürümü AB kopyasını kaybetmesin.
+                eski_ab_yol = os.path.join(args.onceki_dizin, eski_ab["ad"])
+                if os.path.isfile(eski_ab_yol):
+                    try:
+                        if _dosya_ozeti(eski_ab_yol) == (eski_ab["sha256"], eski_ab["boyut"]):
+                            ab_gecici = os.path.join(args.cikti, f".{AB_DOSYA_ADI}.part")
+                            gecici_dosyalar.append(ab_gecici)
+                            shutil.copyfile(eski_ab_yol, ab_gecici)
+                            tasinan = dict(eski_ab)
+                            if ab_kontrol_at is not None:
+                                tasinan["son_kontrol_at"] = ab_kontrol_at
+                            if ab_yeni_rss_pub is not None:
+                                tasinan["rss_pub_date"] = ab_yeni_rss_pub
+                            manifest["ab"] = tasinan
+                        else:
+                            _uyari_bildir(
+                                f"önceki {eski_ab['ad']} önceki manifestin özetine uymuyor; "
+                                "yeni sürüme AB dosyası taşınmadı"
+                            )
+                    except OSError as hata:
+                        _uyari_bildir(_kisa(f"önceki AB dosyası taşınamadı: {hata}"))
+                else:
+                    _uyari_bildir(
+                        f"önceki sürümün {eski_ab['ad']} dosyası yok; yeni sürüme AB taşınmadı"
+                    )
+
         manifest_dogrula(manifest, anahtarlar)
         manifest_verisi = manifest_baytlari(manifest)
 
@@ -1817,11 +2258,19 @@ def main(
         if not degisti and onceki is not None:
             # Dosyalar ve OFAC yayın verisi önceki sürümle aynı (ör. yayın verisi bu kez
             # alınamadı): yeni sürüm yerine nabız; tazelik ölçütü yine yenilenir.
-            return _nabiz_yaz(args.cikti, onceki, saat())
+            return _nabiz_yaz(
+                args.cikti,
+                onceki,
+                saat(),
+                ab_kontrol_at=ab_kontrol_at,
+                ab_rss_pub_date=ab_yeni_rss_pub,
+            )
 
         # Bütün denetimler geçti: dosyaları son adlarına taşı, manifesti en son yaz.
         for liste in listeler:
             os.replace(yeni_yollar[liste["anahtar"]], os.path.join(args.cikti, liste["ad"]))
+        if ab_gecici is not None and "ab" in manifest:
+            os.replace(ab_gecici, os.path.join(args.cikti, manifest["ab"]["ad"]))
         for gecici, ad in delta_dosyalari:
             os.replace(gecici, os.path.join(args.cikti, ad))
         if degisiklik_verisi is not None:
@@ -1842,10 +2291,22 @@ def main(
             _sil(gecici)
 
 
-def _nabiz_yaz(cikti: str, onceki: dict, an: datetime) -> int:
-    """Nabız: önceki manifest yalnız son_kontrol_at yenilenerek yazılır (dosya indirilmez ya da
-    indirilenler yayımlanmaz); iş akışı onu son sürüme yükler."""
+def _nabiz_yaz(
+    cikti: str,
+    onceki: dict,
+    an: datetime,
+    *,
+    ab_kontrol_at: str | None = None,
+    ab_rss_pub_date: str | None = None,
+) -> int:
+    """Nabız: önceki manifest yalnız son_kontrol_at (ve AB doğrulandıysa ab.son_kontrol_at)
+    yenilenerek yazılır; iş akışı onu son sürüme yükler."""
     manifest = dict(onceki, son_kontrol_at=_iso(an))
+    if "ab" in manifest and ab_kontrol_at is not None:
+        ab = dict(manifest["ab"], son_kontrol_at=ab_kontrol_at)
+        if ab_rss_pub_date is not None:
+            ab["rss_pub_date"] = ab_rss_pub_date
+        manifest["ab"] = ab
     manifest_dogrula(manifest)
     _atomik_yaz(os.path.join(cikti, "manifest.json"), manifest_baytlari(manifest))
     _github_ciktisi_yaz({"etiket": manifest["etiket"], "degisti": "false", "nabiz": "true"})

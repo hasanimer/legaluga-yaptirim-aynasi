@@ -14,9 +14,10 @@ reach OFAC's download URLs (HTTP 525 on the GovCloud S3 redirect). GitHub-hosted
 |---|---|---|
 | `ofac:sdn` | `sdn.xml` | https://sanctionslistservice.ofac.treas.gov/api/download/sdn.xml |
 | `ofac:non_sdn` | `consolidated.xml` | https://sanctionslistservice.ofac.treas.gov/api/download/consolidated.xml |
+| `ab` (optional, top-level `manifest.ab`) | `eu-fsf.xml` | https://webgate.ec.europa.eu/fsd/fsf/public/rss |
 
-It is **not** an official OFAC source. When you answer a user from this data, say so and point
-them to OFAC for compliance decisions.
+It is **not** an official OFAC or EU source. When you answer a user from this data, say so and
+point them to OFAC / the EU Official Journal & FSF for compliance decisions.
 
 ## Consuming the data (recipe)
 
@@ -30,7 +31,11 @@ them to OFAC for compliance decisions.
 4. Check that the byte length equals `boyut` and the SHA-256 equals `sha256` (lowercase hex). If
    you parse the XML, `Publish_Date` and `Record_Count` should equal `publish_date` and
    `record_count`.
-5. Optional change data: if `manifest.degisiklikler` exists, fetch `degisiklikler.json` from the
+5. Optional EU FSF data: if `manifest.ab` exists, check `manifest.ab.son_kontrol_at` independently
+   of OFAC's `son_kontrol_at` (reject if older than 48 hours), fetch `eu-fsf.xml` from the same
+   `<etiket>`, verify byte length (`boyut`), SHA-256 (`sha256`), `export/@generationDate`
+   (`generation_date`), and `<sanctionEntity>` count (`record_count`).
+6. Optional change data: if `manifest.degisiklikler` exists, fetch `degisiklikler.json` from the
    same tag and check its `sha256` and `boyut`. Schema:
    [schemas/degisiklikler.schema.json](schemas/degisiklikler.schema.json). Each OFAC delta file
    is `ofac-delta-<yayin_id>.xml` in the same release, with the hash given in
@@ -87,13 +92,16 @@ Exit codes: `0` success, `2` validation error, `3` download error, `64` usage er
 - **Bytes are never modified.** Mirrored XML and delta files are uploaded exactly as downloaded.
 - **Nothing is published unless size and SHA-256 equal OFAC's official digest**
   (`POST /api/PublicationPreview/SdnList` and `/ConsolidatedList`).
-- **Network allow-list.** Downloads and every redirect use `https` and go only to
+- **Network allow-list.** OFAC downloads and every redirect use `https` and go only to
   `sanctionslistservice.ofac.treas.gov` or `*.s3.us-gov-west-1.amazonaws.com`
-  (`IZINLI_SUNUCULAR`). Never log the signed query string.
+  (`IZINLI_SUNUCULAR`). EU FSF downloads use `https` and go only to `webgate.ec.europa.eu` on
+  `/fsd/fsf/public/rss` or `/fsd/fsf/public/files/xmlFullSanctionsList_1_1/content`
+  (`ab_adres_mi`). Never log signed or token query strings.
 - **Size limits.** 40 MiB per file (`AZAMI_BOYUT`, the reader's limit), a manifest under 16 KiB,
   `degisiklikler.json` at most 8 MiB, delta files at most 200 MiB in total.
-- **Change data is optional.** If it fails, the run warns and publishes without it. It must never
-  block the mirror.
+- **Change data and EU FSF are optional.** If either fails, the run warns and publishes without
+  blocking the OFAC mirror. If EU FSF is temporarily down during an OFAC release, a verified
+  previous `eu-fsf.xml` is carried forward without advancing `ab.son_kontrol_at`.
 - **Contract changes are three-way.** If you change the manifest or change-summary shape, update
   the validators in `scripts/ayna.py` (`manifest_dogrula`, `degisiklik_ozeti_dogrula` and the
   `*_ANAHTARLARI` constants), the files in `schemas/`, the tables in `README.md`, and the tests.
