@@ -810,13 +810,17 @@ class UctanUcaTestler(SunuculuTest):
         self.assertEqual(kod, 3, hata)
         self.assertEqual(len(self.uykular), ayna.YENIDEN_DENEME)
 
-    # Bu sınıfın testleri değişiklik verisi kapalıyken (özellikten önceki davranış) çalışır;
-    # DegisiklikUctanUcaTestleri açık hâlini sınar.
+    # Bu sınıfın testleri değişiklik verisi ve AB aynası kapalıyken (temel OFAC davranışı)
+    # çalışır; DegisiklikUctanUcaTestleri ve AbUctanUcaTestleri açık hâllerini sınar.
     degisiklikler_acik = False
+    ab_acik = False
 
     def calistir(self, argv, an=datetime(2026, 10, 4, 15, 30, 12, tzinfo=timezone.utc)):
+        argv = list(argv)
         if not self.degisiklikler_acik:
-            argv = list(argv) + ["--degisiklikler-kapali"]
+            argv.append("--degisiklikler-kapali")
+        if not self.ab_acik:
+            argv.append("--ab-kapali")
         cikti, hata = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(cikti), contextlib.redirect_stderr(hata):
             kod = ayna.main(
@@ -827,6 +831,9 @@ class UctanUcaTestler(SunuculuTest):
                 adres_denetimi=self.yerel_adres_mi,
                 gecmis_koku=self.taban + "/changes/history/",
                 delta_koku=self.taban + "/changes/",
+                ab_rss_url=self.taban + "/fsd/fsf/public/rss",
+                ab_adres_denetimi=self.yerel_adres_mi,
+                ab_asgari_kayit=2,
             )
         return kod, cikti.getvalue(), hata.getvalue()
 
@@ -1784,6 +1791,13 @@ class SemaTestleri(unittest.TestCase):
         self.assertEqual(
             isaretci["properties"]["boyut"]["maximum"], ayna.DEGISIKLIK_OZETI_AZAMI_BAYT
         )
+        ab = sema["properties"]["ab"]
+        self.assertEqual(ab["required"], list(ayna.AB_ANAHTARLARI))
+        self.assertEqual(sorted(ab["properties"]), sorted(ayna.AB_ANAHTARLARI))
+        self.assertEqual(ab["properties"]["ad"]["const"], ayna.AB_DOSYA_ADI)
+        self.assertEqual(ab["properties"]["kaynak_url"]["const"], ayna.AB_RSS_URL)
+        self.assertEqual(ab["properties"]["boyut"]["maximum"], ayna.AZAMI_BOYUT)
+        self.assertEqual(ab["properties"]["record_count"]["minimum"], 1)
 
     def test_degisiklik_semasi_betikle_ayni(self):
         sema = self.sema("degisiklikler.schema.json")
@@ -1821,6 +1835,12 @@ class SemaTestleri(unittest.TestCase):
              ["2026-12-08T00:00:00-05:00", "2026-12-08T00:00:00Z", "2026-12-08"]),
             (degisiklik["yayin_turu"]["pattern"], ayna.YAYIN_TURU_RE,
              ["Standard Action", "", "-x", "a" * 101]),
+            (self.sema("manifest.schema.json")["properties"]["ab"]["properties"]["generation_date"]["pattern"],
+             ayna.DELTA_TARIHI_RE,
+             ["2026-12-10T10:15:23+01:00", "2026-12-10T09:15:23Z", "2026-12-10"]),
+            (self.sema("manifest.schema.json")["properties"]["ab"]["properties"]["rss_pub_date"]["pattern"],
+             ayna.AB_RSS_PUB_DATE_RE,
+             ["Thu, 10 Dec 2026 09:15:23 GMT", "", "a" * 65, "bad\nline"]),
         )
         for desen, ifade, degerler in ornekler:
             for deger in degerler:
@@ -1857,6 +1877,416 @@ class SemaTestleri(unittest.TestCase):
         self.assertEqual(sorted(manifest), sorted(sema["required"]))
         self.assertEqual(sorted(girdi), sorted(sema["$defs"]["dosya"]["required"]))
         self.assertIsNotNone(re.fullmatch(sema["$defs"]["etiket"]["pattern"], manifest["etiket"]))
+
+
+# --------------------------------------------------------------------------- AB FSF aynası
+
+AB_NS = "http://eu.europa.ec/fpi/fsd/export"
+
+
+def ab_xml_uret(
+    kayit: int = 3,
+    generation_date: str | None = "2026-10-02T14:30:00+02:00",
+    kok: str = "export",
+    ad_alani: str | None = AB_NS,
+    kimlikler=None,
+) -> bytes:
+    """AB FSF XML v1.1 biçiminde küçük, sentetik bir XML üretir."""
+    kimlikler = [f"EU.{i}.1" for i in range(1, kayit + 1)] if kimlikler is None else list(kimlikler)
+    xmlns = f' xmlns="{ad_alani}"' if ad_alani else ""
+    tarih = f' generationDate="{generation_date}"' if generation_date is not None else ""
+    parcalar = ['<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n', f"<{kok}{xmlns}{tarih}>\n"]
+    for i, ref in enumerate(kimlikler, 1):
+        ref_ozn = f' euReferenceNumber="{ref}"' if ref else ""
+        parcalar.append(
+            f'  <sanctionEntity{ref_ozn} logicalId="{i}">'
+            f'<subjectType code="person"/><nameAlias wholeName="ORNEK {i}"/>'
+            '<regulation programme="TEST" publicationDate="2026-10-01"/></sanctionEntity>\n'
+        )
+    parcalar.append(f"</{kok}>\n")
+    return "".join(parcalar).encode("utf-8")
+
+
+def ab_rss_uret(
+    xml_url: str,
+    pub_date: str | None = "Fri, 02 Oct 2026 12:30:00 GMT",
+    boyut: int | None = None,
+    baslik: str = ayna.AB_RSS_BASLIK,
+) -> bytes:
+    pub = f"<pubDate>{pub_date}</pubDate>" if pub_date is not None else ""
+    len_ozn = f' length="{boyut}"' if boyut is not None else ""
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        "<rss version=\"2.0\"><channel>"
+        "<item><title>PDF - v1.0</title><link>https://webgate.ec.europa.eu/fsd/fsf/public/files/pdf/content</link></item>"
+        f"<item><title>{baslik}</title><link>{xml_url}</link>{pub}"
+        f'<enclosure url="{xml_url}"{len_ozn} type="application/xml"/></item>'
+        "</channel></rss>\n"
+    ).encode("utf-8")
+
+
+def ab_girdi(
+    sha="d" * 64,
+    boyut=1500,
+    generation_date="2026-10-02T14:30:00+02:00",
+    rss_pub_date="Fri, 02 Oct 2026 12:30:00 GMT",
+    record_count=3,
+    indirildi_at="2026-10-04T15:30:05Z",
+    son_kontrol_at="2026-10-04T15:30:05Z",
+) -> dict:
+    return {
+        "ad": ayna.AB_DOSYA_ADI,
+        "kaynak_url": ayna.AB_RSS_URL,
+        "indirildi_at": indirildi_at,
+        "son_kontrol_at": son_kontrol_at,
+        "sha256": sha,
+        "boyut": boyut,
+        "generation_date": generation_date,
+        "rss_pub_date": rss_pub_date,
+        "record_count": record_count,
+    }
+
+
+class AbDogrulamaTestleri(GeciciDizinli):
+    def test_ab_adres_izin_listesi(self):
+        for url in (
+            "https://webgate.ec.europa.eu/fsd/fsf/public/rss",
+            "https://webgate.ec.europa.eu:443/fsd/fsf/public/files/xmlFullSanctionsList_1_1/content?token=dG9rZW4tMjAxNw",
+        ):
+            self.assertTrue(ayna.ab_adres_mi(url), url)
+        for url in (
+            "https://sorry.ec.europa.eu/",
+            "http://webgate.ec.europa.eu/fsd/fsf/public/rss",
+            "https://webgate.ec.europa.eu:8443/fsd/fsf/public/rss",
+            "https://kullanici@webgate.ec.europa.eu/fsd/fsf/public/rss",
+            "https://webgate.ec.europa.eu/fsd/fsf/public/files/pdfFullSanctionsList/content?token=x",
+            "https://ornek.com/fsd/fsf/public/rss",
+            "https://webgate.ec.europa.eu/fsd/fsf/public/rss\r\n",
+            "",
+        ):
+            self.assertFalse(ayna.ab_adres_mi(url), url)
+
+    def test_ab_rss_coz(self):
+        xml_url = "https://webgate.ec.europa.eu/fsd/fsf/public/files/xmlFullSanctionsList_1_1/content?token=test"
+        sonuc = ayna.ab_rss_coz(ab_rss_uret(xml_url, boyut=12345))
+        self.assertEqual(
+            sonuc, {"url": xml_url, "pub_date": "Fri, 02 Oct 2026 12:30:00 GMT", "boyut": 12345}
+        )
+        # Boş pubDate None döner.
+        self.assertIsNone(ayna.ab_rss_coz(ab_rss_uret(xml_url, pub_date=None))["pub_date"])
+        for bozuk in (
+            b"<!DOCTYPE rss><rss/>",
+            b"<html/>",
+            ab_rss_uret(xml_url, baslik="CSV - v1.1"),
+            ab_rss_uret("https://sorry.ec.europa.eu/fsd/fsf/public/files/xmlFullSanctionsList_1_1/content"),
+            ab_rss_uret("https://webgate.ec.europa.eu/fsd/fsf/public/files/other/content"),
+            ab_rss_uret(xml_url, pub_date="x" * 65),
+        ):
+            with self.assertRaises(ayna.DogrulamaHatasi, msg=bozuk[:120]):
+                ayna.ab_rss_coz(bozuk)
+
+    def test_ab_xml_dogrula(self):
+        simdi = datetime(2026, 10, 4, 15, 0, 0, tzinfo=timezone.utc)
+        yol = self.yaz("eu.xml", ab_xml_uret(kayit=4))
+        self.assertEqual(
+            ayna.ab_xml_dogrula(yol, asgari_kayit=2, simdi=simdi),
+            {"generation_date": "2026-10-02T14:30:00+02:00", "record_count": 4},
+        )
+        # Ad alansız ve logicalId yedekli kayıt kabul edilir.
+        yol2 = self.yaz("eu2.xml", ab_xml_uret(ad_alani=None, kimlikler=["", ""]))
+        self.assertEqual(ayna.ab_xml_dogrula(yol2, asgari_kayit=2, simdi=simdi)["record_count"], 2)
+
+        for veri, desen in (
+            (b'<?xml version="1.0"?><!DOCTYPE export><export/>', "DTD"),
+            (ab_xml_uret(kok="sdnList"), "kök"),
+            (ab_xml_uret(generation_date=None), "generationDate"),
+            (ab_xml_uret(generation_date="2026-02-30T10:00:00Z"), "generationDate"),
+            (ab_xml_uret(generation_date="2026-10-07T00:00:00Z"), "ileri tarihli"),
+            (ab_xml_uret(kimlikler=["EU.1.1", "EU.1.1"]), "tekrar"),
+            (ab_xml_uret(kayit=1), "asgari"),
+            (
+                b'<export generationDate="2026-10-02T10:00:00Z"><sanctionEntity/></export>',
+                "kimliği",
+            ),
+        ):
+            with self.assertRaisesRegex(ayna.DogrulamaHatasi, desen, msg=veri[:120]):
+                ayna.ab_xml_dogrula(self.yaz("bozuk.xml", veri), asgari_kayit=2, simdi=simdi)
+
+    def test_ab_onceki_ile_karsilastir(self):
+        eski = ab_girdi(generation_date="2026-10-02T14:30:00+02:00", record_count=100)
+        # Aynı an (UTC 12:30), %10 düşüş kabul; %11 düşüş reddedilir.
+        ayna.ab_onceki_ile_karsilastir(
+            ab_girdi(generation_date="2026-10-02T12:30:00Z", record_count=90), eski
+        )
+        with self.assertRaisesRegex(ayna.DogrulamaHatasi, "düştü"):
+            ayna.ab_onceki_ile_karsilastir(
+                ab_girdi(generation_date="2026-10-02T12:30:00Z", record_count=89), eski
+            )
+        # Daha eski tarih reddedilir; daha yeni tarihte büyük düşüş kabul.
+        with self.assertRaisesRegex(ayna.DogrulamaHatasi, "geriledi"):
+            ayna.ab_onceki_ile_karsilastir(
+                ab_girdi(generation_date="2026-10-02T12:29:59Z", record_count=100), eski
+            )
+        ayna.ab_onceki_ile_karsilastir(
+            ab_girdi(generation_date="2026-10-03T00:00:00Z", record_count=50), eski
+        )
+
+    def test_ab_manifest_ve_degisti_mi(self):
+        m = dict(manifest(), ab=ab_girdi())
+        ayna.manifest_dogrula(m, ["ofac:sdn", "ofac:non_sdn"])
+        ayna.manifest_dogrula(dict(manifest(), ab=ab_girdi(rss_pub_date=None)))
+        for bozuk in (
+            "eu-fsf.xml",
+            dict(ab_girdi(), fazla=1),
+            dict(ab_girdi(), ad="sdn.xml"),
+            dict(ab_girdi(), kaynak_url="https://ornek.com/rss"),
+            ab_girdi(indirildi_at="2026-02-30T00:00:00Z"),
+            ab_girdi(indirildi_at="2026-10-04T15:30:05Z", son_kontrol_at="2026-10-04T15:30:04Z"),
+            ab_girdi(sha="XYZ"),
+            ab_girdi(boyut=0),
+            ab_girdi(boyut=ayna.AZAMI_BOYUT + 1),
+            ab_girdi(generation_date="10/02/2026"),
+            ab_girdi(rss_pub_date="a\nb"),
+            ab_girdi(record_count=0),
+        ):
+            with self.assertRaises(ayna.DogrulamaHatasi, msg=repr(bozuk)):
+                ayna.manifest_dogrula(dict(manifest(), ab=bozuk))
+
+        eski = manifest()
+        self.assertTrue(ayna.degisti_mi(dict(manifest(), ab=ab_girdi()), eski))
+        onceki = dict(manifest(), ab=ab_girdi(sha="d" * 64))
+        self.assertFalse(ayna.degisti_mi(dict(manifest(), ab=ab_girdi(sha="d" * 64)), onceki))
+        self.assertTrue(ayna.degisti_mi(dict(manifest(), ab=ab_girdi(sha="e" * 64)), onceki))
+        # AB alınamayan çalıştırma (ab yok), dosyalar aynıysa öncekinin yerine geçmez.
+        self.assertFalse(ayna.degisti_mi(manifest(), onceki))
+
+
+class AbUctanUcaTestleri(UctanUcaTestler):
+    ab_acik = True
+
+    def setUp(self):
+        super().setUp()
+        self.ab_xml = ab_xml_uret(kayit=3, generation_date="2026-10-02T14:30:00+02:00")
+        self.ab_pub_date = "Fri, 02 Oct 2026 12:30:00 GMT"
+        self.ab_rss_ozel = None
+        self.ab_xml_url = self.taban + ayna.AB_XML_YOLU + "?token=gizli-ab-jetonu"
+        self.sunucu.yollar["/fsd/fsf/public/rss"] = lambda: (
+            self.ab_rss_ozel
+            if self.ab_rss_ozel is not None
+            else (
+                200,
+                {"Content-Type": "application/xml"},
+                ab_rss_uret(self.ab_xml_url, pub_date=self.ab_pub_date, boyut=len(self.ab_xml)),
+            )
+        )
+        self.sunucu.yollar[ayna.AB_XML_YOLU + "?token=gizli-ab-jetonu"] = lambda: (
+            200,
+            {"Content-Type": "application/xml"},
+            self.ab_xml,
+        )
+
+    def _onceki_hazirla(self, cikti_dizini: str) -> str:
+        onceki_dizini = os.path.join(self.dizin, "onceki")
+        os.makedirs(onceki_dizini, exist_ok=True)
+        for ad in os.listdir(onceki_dizini):
+            os.remove(os.path.join(onceki_dizini, ad))
+        for ad in ("manifest.json", "sdn.xml", "consolidated.xml", "eu-fsf.xml"):
+            kaynak = os.path.join(cikti_dizini, ad)
+            if os.path.isfile(kaynak):
+                os.replace(kaynak, os.path.join(onceki_dizini, ad))
+        open(self.github_ciktisi, "w").close()
+        return os.path.join(onceki_dizini, "manifest.json")
+
+    def test_ilk_calistirma_ve_degismeyen_ikinci_calistirma(self):
+        cikti_dizini = os.path.join(self.dizin, "cikti")
+        notlar = os.path.join(self.dizin, "notlar.md")
+        kod, cikti, hata = self.calistir(["--cikti", cikti_dizini, "--notlar", notlar])
+        self.assertEqual(kod, 0, hata)
+        self.assertEqual(
+            sorted(os.listdir(cikti_dizini)),
+            ["consolidated.xml", "eu-fsf.xml", "manifest.json", "sdn.xml"],
+        )
+        m = ayna.manifest_oku(os.path.join(cikti_dizini, "manifest.json"))
+        self.assertEqual(m["ab"]["ad"], "eu-fsf.xml")
+        self.assertEqual(m["ab"]["kaynak_url"], ayna.AB_RSS_URL)
+        self.assertEqual(m["ab"]["sha256"], hashlib.sha256(self.ab_xml).hexdigest())
+        self.assertEqual(m["ab"]["record_count"], 3)
+        self.assertNotIn("gizli-ab-jetonu", json.dumps(m))
+        with open(notlar, encoding="utf-8") as dosya:
+            notlar_metni = dosya.read()
+        self.assertIn("Avrupa Birliği (EU FSF)", notlar_metni)
+        self.assertIn("2011/833/EU", notlar_metni)
+        self.assertNotIn("gizli-ab-jetonu", notlar_metni)
+        self.assertEqual(
+            ayna.yayin_dosyalari(cikti_dizini),
+            ["sdn.xml", "consolidated.xml", "eu-fsf.xml", "manifest.json"],
+        )
+
+        # İkinci çalıştırmada RSS pubDate + boyut aynı: eu-fsf.xml yeniden indirilmez, ab.son_kontrol_at yenilenir.
+        onceki = self._onceki_hazirla(cikti_dizini)
+        self.sunucu.istekler.clear()
+        ikinci = os.path.join(self.dizin, "ikinci")
+        kod, cikti, hata = self.calistir(
+            ["--cikti", ikinci, "--onceki", onceki, "--onceki-dizin", os.path.dirname(onceki)],
+            an=datetime(2026, 10, 4, 18, 17, 3, tzinfo=timezone.utc),
+        )
+        self.assertEqual(kod, 0, hata)
+        self.assertIn("nabız", cikti)
+        self.assertFalse(any(ayna.AB_XML_YOLU in yol for yol, _ in self.sunucu.istekler))
+        m2 = ayna.manifest_oku(os.path.join(ikinci, "manifest.json"))
+        self.assertEqual(m2["son_kontrol_at"], "2026-10-04T18:17:03Z")
+        self.assertEqual(m2["ab"]["son_kontrol_at"], "2026-10-04T18:17:03Z")
+        self.assertEqual(m2["ab"]["indirildi_at"], "2026-10-04T15:30:12Z")
+
+    def test_nabiz_dosya_indirmeden_son_kontrol_at_yeniler(self):
+        ilk = os.path.join(self.dizin, "ilk")
+        self.assertEqual(self.calistir(["--cikti", ilk])[0], 0)
+        onceki = self._onceki_hazirla(ilk)
+        self.sunucu.istekler.clear()
+        ikinci = os.path.join(self.dizin, "ikinci")
+        kod, cikti, hata = self.calistir(
+            ["--cikti", ikinci, "--onceki", onceki, "--onceki-dizin", os.path.dirname(onceki)],
+            an=datetime(2026, 10, 4, 18, 30, 0, tzinfo=timezone.utc),
+        )
+        self.assertEqual(kod, 0, hata)
+        self.assertIn("nabız", cikti)
+        self.assertEqual(os.listdir(ikinci), ["manifest.json"])
+        m = ayna.manifest_oku(os.path.join(ikinci, "manifest.json"))
+        self.assertEqual(m["ab"]["son_kontrol_at"], "2026-10-04T18:30:00Z")
+
+    def test_gerileme_denetimi_elle_atlanir(self):
+        onceki = manifest(sdn=girdi(publish_date="10/03/2026", record_count=12))
+        onceki_yolu = self.yaz("onceki.json", ayna.manifest_baytlari(onceki))
+        cikti_dizini = os.path.join(self.dizin, "cikti")
+        kod, _, hata = self.calistir(
+            ["--cikti", cikti_dizini, "--onceki", onceki_yolu, "--gerileme-denetimini-atla"]
+        )
+        self.assertEqual(kod, 0, hata)
+        self.assertEqual(
+            sorted(os.listdir(cikti_dizini)),
+            ["consolidated.xml", "eu-fsf.xml", "manifest.json", "sdn.xml"],
+        )
+
+    def test_ab_bakimda_sorry_yonlendirmesi_ofac_durmaz_ve_ab_nabzi_ilerlemez(self):
+        ilk = os.path.join(self.dizin, "ilk")
+        self.assertEqual(self.calistir(["--cikti", ilk])[0], 0)
+        onceki = self._onceki_hazirla(ilk)
+        # FSF bakım yönlendirmesi (izin listesi dışı sunucu)
+        self.ab_rss_ozel = (307, {"Location": "https://sorry.ec.europa.eu/"}, b"")
+        ikinci = os.path.join(self.dizin, "ikinci")
+        kod, cikti, hata = self.calistir(
+            ["--cikti", ikinci, "--onceki", onceki, "--onceki-dizin", os.path.dirname(onceki)],
+            an=datetime(2026, 10, 4, 18, 17, 3, tzinfo=timezone.utc),
+        )
+        self.assertEqual(kod, 0, hata)
+        self.assertIn("AB FSF alınamadı", hata)
+        self.assertIn("sorry.ec.europa.eu", hata)
+        self.assertIn("nabız", cikti)
+        m = ayna.manifest_oku(os.path.join(ikinci, "manifest.json"))
+        # OFAC nabzı ilerler, AB nabzı eski saatinde kalır.
+        self.assertEqual(m["son_kontrol_at"], "2026-10-04T18:17:03Z")
+        self.assertEqual(m["ab"]["son_kontrol_at"], "2026-10-04T15:30:12Z")
+
+    def test_ofac_degisirken_ab_bakimdaysa_onceki_eu_fsf_tasinir(self):
+        ilk = os.path.join(self.dizin, "ilk")
+        self.assertEqual(self.calistir(["--cikti", ilk])[0], 0)
+        onceki = self._onceki_hazirla(ilk)
+        self.sdn = xml_uret(kayit=13, ad_alani=OFAC_NS, publish_date="10/03/2026")
+        self.ab_rss_ozel = (307, {"Location": "https://sorry.ec.europa.eu/"}, b"")
+        ikinci = os.path.join(self.dizin, "ikinci")
+        kod, cikti, hata = self.calistir(
+            ["--cikti", ikinci, "--onceki", onceki, "--onceki-dizin", os.path.dirname(onceki)],
+            an=datetime(2026, 10, 4, 18, 17, 3, tzinfo=timezone.utc),
+        )
+        self.assertEqual(kod, 0, hata)
+        self.assertIn("degisti", cikti)
+        self.assertIn("AB FSF alınamadı", hata)
+        self.assertEqual(
+            ayna.yayin_dosyalari(ikinci),
+            ["sdn.xml", "consolidated.xml", "eu-fsf.xml", "manifest.json"],
+        )
+        m = ayna.manifest_oku(os.path.join(ikinci, "manifest.json"))
+        self.assertEqual(m["ab"]["sha256"], hashlib.sha256(self.ab_xml).hexdigest())
+        self.assertEqual(m["ab"]["son_kontrol_at"], "2026-10-04T15:30:12Z")
+
+    def test_yalniz_ab_degisirse_yeni_surum_acilir(self):
+        ilk = os.path.join(self.dizin, "ilk")
+        self.assertEqual(self.calistir(["--cikti", ilk])[0], 0)
+        onceki = self._onceki_hazirla(ilk)
+        self.ab_xml = ab_xml_uret(kayit=4, generation_date="2026-10-04T16:00:00+02:00")
+        self.ab_pub_date = "Sun, 04 Oct 2026 14:00:00 GMT"
+        ikinci = os.path.join(self.dizin, "ikinci")
+        kod, cikti, hata = self.calistir(
+            ["--cikti", ikinci, "--onceki", onceki, "--onceki-dizin", os.path.dirname(onceki)],
+            an=datetime(2026, 10, 4, 18, 17, 3, tzinfo=timezone.utc),
+        )
+        self.assertEqual(kod, 0, hata)
+        self.assertIn("ayna-202610041817 degisti", cikti)
+        m = ayna.manifest_oku(os.path.join(ikinci, "manifest.json"))
+        self.assertEqual(m["ab"]["record_count"], 4)
+        self.assertEqual(m["ab"]["sha256"], hashlib.sha256(self.ab_xml).hexdigest())
+
+    def test_ab_rss_yeni_ama_dosya_ayni_ise_nabiz_ve_rss_tarihi_yenilenir(self):
+        ilk = os.path.join(self.dizin, "ilk")
+        self.assertEqual(self.calistir(["--cikti", ilk])[0], 0)
+        onceki = self._onceki_hazirla(ilk)
+        self.ab_pub_date = "Sun, 04 Oct 2026 17:00:00 GMT"
+        ikinci = os.path.join(self.dizin, "ikinci")
+        kod, cikti, hata = self.calistir(
+            ["--cikti", ikinci, "--onceki", onceki, "--onceki-dizin", os.path.dirname(onceki)],
+            an=datetime(2026, 10, 4, 18, 17, 3, tzinfo=timezone.utc),
+        )
+        self.assertEqual(kod, 0, hata)
+        self.assertIn("nabız", cikti)
+        m = ayna.manifest_oku(os.path.join(ikinci, "manifest.json"))
+        self.assertEqual(m["ab"]["rss_pub_date"], "Sun, 04 Oct 2026 17:00:00 GMT")
+        self.assertEqual(m["ab"]["son_kontrol_at"], "2026-10-04T18:17:03Z")
+
+    def test_ab_gerilerse_uyari_ofac_etkilenmez(self):
+        ilk = os.path.join(self.dizin, "ilk")
+        self.assertEqual(self.calistir(["--cikti", ilk])[0], 0)
+        onceki = self._onceki_hazirla(ilk)
+        self.ab_xml = ab_xml_uret(kayit=3, generation_date="2026-10-01T10:00:00+02:00")
+        self.ab_pub_date = "Sun, 04 Oct 2026 17:00:00 GMT"
+        ikinci = os.path.join(self.dizin, "ikinci")
+        kod, cikti, hata = self.calistir(
+            ["--cikti", ikinci, "--onceki", onceki, "--onceki-dizin", os.path.dirname(onceki)],
+            an=datetime(2026, 10, 4, 18, 17, 3, tzinfo=timezone.utc),
+        )
+        self.assertEqual(kod, 0, hata)
+        self.assertIn("geriledi", hata)
+        self.assertIn("nabız", cikti)
+        m = ayna.manifest_oku(os.path.join(ikinci, "manifest.json"))
+        self.assertEqual(m["ab"]["generation_date"], "2026-10-02T14:30:00+02:00")
+        self.assertEqual(m["ab"]["son_kontrol_at"], "2026-10-04T15:30:12Z")
+
+    def test_ab_kapali_iken_nabiz_korur_yeni_surum_cikarir(self):
+        ilk = os.path.join(self.dizin, "ilk")
+        self.assertEqual(self.calistir(["--cikti", ilk])[0], 0)
+        onceki = self._onceki_hazirla(ilk)
+        self.ab_acik = False
+        ikinci = os.path.join(self.dizin, "ikinci")
+        kod, cikti, hata = self.calistir(
+            ["--cikti", ikinci, "--onceki", onceki, "--onceki-dizin", os.path.dirname(onceki)],
+            an=datetime(2026, 10, 4, 18, 17, 3, tzinfo=timezone.utc),
+        )
+        self.assertEqual(kod, 0, hata)
+        self.assertIn("nabız", cikti)
+        m = ayna.manifest_oku(os.path.join(ikinci, "manifest.json"))
+        self.assertIn("ab", m)
+        self.assertEqual(m["ab"]["son_kontrol_at"], "2026-10-04T15:30:12Z")
+        self.sdn = xml_uret(kayit=13, ad_alani=OFAC_NS, publish_date="10/03/2026")
+        ucuncu = os.path.join(self.dizin, "ucuncu")
+        kod, cikti, hata = self.calistir(
+            ["--cikti", ucuncu, "--onceki", onceki, "--onceki-dizin", os.path.dirname(onceki)],
+            an=datetime(2026, 10, 4, 18, 17, 3, tzinfo=timezone.utc),
+        )
+        self.assertEqual(kod, 0, hata)
+        self.assertIn("degisti", cikti)
+        self.assertEqual(
+            sorted(os.listdir(ucuncu)), ["consolidated.xml", "manifest.json", "sdn.xml"]
+        )
+        self.assertNotIn("ab", ayna.manifest_oku(os.path.join(ucuncu, "manifest.json")))
 
 
 class IsAkisiTestleri(unittest.TestCase):

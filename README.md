@@ -40,6 +40,8 @@ Her sürümde şu dosyalar bulunur:
 - `degisiklikler.json` ve `ofac-delta-<yayın>.xml` (isteğe bağlı): OFAC'ın resmî değişiklik
   akışındaki en yeni 30 yayının delta dosyaları ve önceki sürüme göre uid farkı; bkz.
   [değişiklik verisi](#değişiklik-verisi).
+- `eu-fsf.xml` (isteğe bağlı): Avrupa Birliği Konsolide Mali Yaptırımlar Listesi'nin (EU FSF,
+  XML v1.1) değiştirilmemiş, bayt bayt kopyası; bkz. [Avrupa Birliği (EU FSF) aynası](#avrupa-birliği-eu-fsf-aynası).
 
 Neden: Legaluga'nın Cloudflare Workers üzerinde çalışan yaptırım taraması OFAC indirme adresine
 doğrudan ulaşamıyor. OFAC adresleri imzalı bir AWS GovCloud S3 adresine yönlendiriyor ve bu
@@ -105,6 +107,56 @@ aynıdır.
 > başarılı çalıştırmada (planlı olarak en geç 6 saatte bir; GitHub'ın gecikmeleri yüzünden pratikte
 > daha seyrek, bkz. [neden bu sıklık](#neden-bu-sıklık)) yenilenir; bu alan da eskiyorsa ayna
 > çalışmıyordur. Listenin tarihi `publish_date`'tir.
+
+## Avrupa Birliği (EU FSF) aynası
+
+Avrupa Komisyonu'nun **Financial Sanctions Files (FSF)** sunucusu (`webgate.ec.europa.eu/fsd/fsf`)
+zaman zaman bakım veya geçici erişim kesintisi (`307 → sorry.ec.europa.eu`) yaşar. Bu dönemlerde
+Legaluga'nın AB taramasının kesilmemesi için ayna, OFAC'tan bağımsız ve **isteğe bağlı** olarak
+AB Konsolide Mali Yaptırımlar Listesi'nin (`XML (Based on XSD) - v1.1`) bayt bayt kopyasını da
+(`eu-fsf.xml`) aynı Release'e koyar.
+
+```json
+"ab": {
+  "ad": "eu-fsf.xml",
+  "kaynak_url": "https://webgate.ec.europa.eu/fsd/fsf/public/rss",
+  "indirildi_at": "2026-12-17T18:00:05Z",
+  "son_kontrol_at": "2026-12-17T18:00:05Z",
+  "sha256": "…",
+  "boyut": 15200000,
+  "generation_date": "2026-12-10T10:15:23+01:00",
+  "rss_pub_date": "Thu, 10 Dec 2026 09:15:23 GMT",
+  "record_count": 6200
+}
+```
+
+| Alan | Anlamı |
+|---|---|
+| `ad` | Release'teki dosya adı (`eu-fsf.xml`). |
+| `kaynak_url` | Resmî AB FSF RSS adresi (token içeren sorgu dizgeleri manifeste veya günlüklere yazılmaz). |
+| `indirildi_at` | Bu `eu-fsf.xml` sürümünün indirildiği an (ISO 8601, UTC). |
+| `son_kontrol_at` | AB FSF nabzı: RSS'in en son başarıyla doğrulandığı an (OFAC'ın `son_kontrol_at` alanından bağımsızdır; FSF kesintideyken güncellenmez). |
+| `sha256` / `boyut` | `eu-fsf.xml` dosyasının SHA-256 özeti ve bayt cinsinden boyutu (en çok 40 MiB). |
+| `generation_date` | XML içindeki `export/@generationDate` özniteliği. |
+| `rss_pub_date` | RSS öğesindeki `pubDate` metni (veya `null`). |
+| `record_count` | XML içindeki `sanctionEntity` sayısı (en az 1000). |
+
+Davranış ve güvenlik kuralları:
+
+- **OFAC'tan tamamen izoledir:** AB FSF bakımdaysa (`sorry.ec.europa.eu`), zaman aşımına uğrarsa
+  veya doğrulamadan geçemezse uyarı verilir; OFAC aynası normal akışına devam eder. Nabızda
+  `ab.son_kontrol_at` değiştirilmez; yeni bir OFAC sürümü açılırsa önceki sürümdeki doğrulanmış
+  `eu-fsf.xml` (özeti doğrulandıktan sonra, eski `ab.son_kontrol_at` korunarak) yeni sürüme
+  taşınır.
+- **İzin listesi:** İndirme ve yönlendirmeler yalnız `https://webgate.ec.europa.eu` (443) üzerinde
+  `/fsd/fsf/public/rss` ve `/fsd/fsf/public/files/xmlFullSanctionsList_1_1/content` yollarına
+  gidebilir.
+- **Doğrulama:** DTD (`<!DOCTYPE`) yok, iyi biçimli XML, kök `export`, geçerli ve bugünden en çok
+  2 gün ileride `generationDate`, tekil `euReferenceNumber`/`logicalId` kimlikli en az 1000
+  `sanctionEntity`, önceki sürüme göre `generationDate` gerilemesi ve aynı tarihte %10'u aşan
+  kayıt düşüşü reddedilir (`--gerileme-denetimini-atla` ile tek seferlik atlanabilir).
+- **Kapatma:** Depo değişkeni `AB_AYNASI=kapali` (veya `--ab-kapali`) AB denetimini ve
+  aynalamasını kapatır; OFAC aynası etkilenmez.
 
 ## Değişiklik verisi
 
@@ -361,6 +413,7 @@ python3 scripts/ayna.py --cikti cikti --onceki onceki/manifest.json --gerileme-d
 python3 scripts/ayna.py --degisti-mi --yeni cikti/manifest.json --onceki onceki/manifest.json
 python3 scripts/ayna.py --cikti cikti --onceki onceki/manifest.json --onceki-dizin onceki
 python3 scripts/ayna.py --cikti cikti --degisiklikler-kapali
+python3 scripts/ayna.py --cikti cikti --ab-kapali
 python3 scripts/ayna.py --yayin-dosyalari cikti
 ```
 
@@ -383,11 +436,16 @@ manifestteki özetine karşı denetleyip Release'e konacak adları satır satır
 
 ## Lisans
 
-- **Veri:** `sdn.xml` ve `consolidated.xml` ABD federal hükümetinin eseridir ve
-  [17 U.S.C. § 105](https://www.law.cornell.edu/uscode/text/17/105) uyarınca ABD'de telif
-  korumasına tabi değildir (kamu malı).
-- **Betikler ve belgeler:** [MIT](LICENSE) © 2026 Hasan İmer Akın. MIT lisansı OFAC verisini
-  kapsamaz.
+- **OFAC verisi:** `sdn.xml`, `consolidated.xml` ve `ofac-delta-*.xml` ABD federal hükümetinin
+  eseridir ve [17 U.S.C. § 105](https://www.law.cornell.edu/uscode/text/17/105) uyarınca ABD'de
+  telif korumasına tabi değildir (kamu malı).
+- **AB FSF verisi:** `eu-fsf.xml` Avrupa Birliği'ne aittir (© European Union) ve Avrupa Komisyonu
+  Yeniden Kullanım Kararı
+  ([2011/833/EU](https://eur-lex.europa.eu/eli/dec/2011/833/oj) / `COM_REUSE`) uyarınca kaynak
+  gösterilerek yayımlanır. Hukuken bağlayıcı metin yalnız Avrupa Birliği Resmî Gazetesi'nde
+  yayımlanan düzenlemelerdir.
+- **Betikler ve belgeler:** [MIT](LICENSE) © 2026 Hasan İmer Akın. MIT lisansı OFAC ya da AB
+  verisini kapsamaz.
 
 Bu deponun MIT lisanslı betiklerini veya belgelerini kullandığınız çalışmalarda [Legaluga Yaptırım Aynası](https://github.com/hasanimer/legaluga-yaptirim-aynasi) bağlantısını paylaşarak atıf yapmanızı rica ederiz.
 
@@ -427,6 +485,13 @@ A byte-for-byte mirror of the U.S. Treasury OFAC **SDN** (`sdn.xml`) and **Non-S
   the eleven releases `ayna-202611182027` to `ayna-202612161708` counted order-only changes as
   changed). `manifest.json` only carries a
   small pointer (`degisiklikler`). Failure to fetch or build change data never blocks the mirror.
+- Optional EU Financial Sanctions Files mirror (disable with repository variable
+  `AB_AYNASI=kapali`): mirrors the unmodified EU Consolidated Financial Sanctions XML v1.1
+  (`eu-fsf.xml`) from `https://webgate.ec.europa.eu/fsd/fsf/public/rss` under top-level
+  `manifest.ab` with its own independent `son_kontrol_at` freshness heartbeat. EU FSF outages
+  (such as `sorry.ec.europa.eu` maintenance redirects) warn without blocking OFAC; verified
+  previous `eu-fsf.xml` is carried forward onto new OFAC releases without bumping
+  `ab.son_kontrol_at`.
 - Legaluga reads `releases/latest/download/manifest.json`, then fetches each file by the tag in
   the manifest (never via `latest`) and checks size and SHA-256.
 - For AI agents: [`llms.txt`](llms.txt), [`AGENTS.md`](AGENTS.md) (reading recipe, invariants and
@@ -451,8 +516,11 @@ A byte-for-byte mirror of the U.S. Treasury OFAC **SDN** (`sdn.xml`) and **Non-S
   unit, schema and workflow invariant suite via `.github/workflows/test.yml`.
 - **This is not an official OFAC source** and is not affiliated with OFAC or the U.S. Department
   of the Treasury. It may be delayed or unavailable. Verify with OFAC for any compliance decision.
-- Data: U.S. Government work, public domain in the U.S. under 17 U.S.C. § 105. Scripts and docs:
-  MIT licensed (see [LICENSE](LICENSE)); the license does not cover the OFAC data.
+- Data: OFAC files are U.S. Government works in the public domain in the U.S. under 17 U.S.C.
+  § 105; `eu-fsf.xml` is © European Union reused with attribution under Commission Decision
+  2011/833/EU (`COM_REUSE`; only texts published in the Official Journal of the EU are authentic).
+  Scripts and docs: MIT licensed (see [LICENSE](LICENSE)); the license does not cover the
+  sanctions data.
 
 
 ## Gizli anahtar taraması (gitleaks)

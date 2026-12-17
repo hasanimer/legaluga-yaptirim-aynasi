@@ -78,6 +78,55 @@
       "if": {"properties": {"son_yayin_id": {"type": "null"}}},
       "then": {"properties": {"yayin_sayisi": {"const": 0}}},
       "else": {"properties": {"yayin_sayisi": {"minimum": 1}}}
+    },
+    "ab": {
+      "description": "Optional European Union Consolidated Financial Sanctions List (EU FSF XML v1.1) asset in the same release. Absent when EU FSF mirroring is disabled (AB_AYNASI=kapali) or EU FSF could not be fetched yet. Has its own freshness heartbeat (son_kontrol_at), independent of OFAC.",
+      "type": "object",
+      "required": ["ad", "kaynak_url", "indirildi_at", "son_kontrol_at", "sha256", "boyut", "generation_date", "rss_pub_date", "record_count"],
+      "properties": {
+        "ad": {
+          "description": "Release asset name of the unmodified EU FSF XML v1.1 file.",
+          "const": "eu-fsf.xml"
+        },
+        "kaynak_url": {
+          "description": "Official EU FSF public RSS URL (never carries query tokens).",
+          "const": "https://webgate.ec.europa.eu/fsd/fsf/public/rss"
+        },
+        "indirildi_at": {
+          "description": "When this eu-fsf.xml version was downloaded.",
+          "$ref": "#/$defs/zaman"
+        },
+        "son_kontrol_at": {
+          "description": "EU FSF heartbeat: when the mirror last verified EU FSF via RSS. Independent of OFAC's son_kontrol_at; never earlier than indirildi_at.",
+          "$ref": "#/$defs/zaman"
+        },
+        "sha256": {
+          "description": "SHA-256 of eu-fsf.xml.",
+          "$ref": "#/$defs/sha256"
+        },
+        "boyut": {
+          "description": "Size of eu-fsf.xml in bytes (at most 40 MiB).",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 41943040
+        },
+        "generation_date": {
+          "description": "export/@generationDate from eu-fsf.xml.",
+          "type": "string",
+          "maxLength": 40,
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,7})?(Z|[+-][0-9]{2}:[0-9]{2})?$"
+        },
+        "rss_pub_date": {
+          "description": "item/pubDate from the EU FSF RSS feed, or null.",
+          "type": ["string", "null"],
+          "pattern": "^[\\x20-\\x7e]{1,64}$"
+        },
+        "record_count": {
+          "description": "Number of sanctionEntity elements in eu-fsf.xml.",
+          "type": "integer",
+          "minimum": 1
+        }
+      }
     }
   },
   "$defs": {
